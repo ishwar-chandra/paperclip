@@ -9,6 +9,7 @@ type IssueGroupHeaderProps = {
   onToggle?: () => void;
   trailing?: ReactNode;
   className?: string;
+  labelClassName?: string;
 };
 
 export function IssueGroupHeader({
@@ -18,26 +19,31 @@ export function IssueGroupHeader({
   onToggle,
   trailing,
   className,
+  labelClassName,
 }: IssueGroupHeaderProps) {
   return (
     <div className={cn("flex items-center py-1.5 pl-1 pr-3", className)}>
       {collapsible ? (
         <button
           type="button"
-          className="flex min-w-0 items-center gap-1.5 text-left"
+          className="flex min-w-0 items-center gap-2 text-left"
           aria-expanded={!collapsed}
           onClick={onToggle}
         >
-          <ChevronRight
-            className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", !collapsed && "rotate-90")}
-          />
-          <span className="truncate text-sm font-semibold uppercase tracking-wide">
+          {/* w-4 centered chevron box matches the task rows' chevron column so
+              the header chevron lines up exactly with the chevrons below it. */}
+          <span className="inline-flex w-4 shrink-0 items-center justify-center">
+            <ChevronRight
+              className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", !collapsed && "rotate-90")}
+            />
+          </span>
+          <span className={cn("truncate text-sm font-semibold uppercase tracking-wide", labelClassName)}>
             {label}
           </span>
         </button>
       ) : (
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm font-semibold uppercase tracking-wide">
+          <span className={cn("truncate text-sm font-semibold uppercase tracking-wide", labelClassName)}>
             {label}
           </span>
         </div>

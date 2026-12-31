@@ -1,84 +1,103 @@
-import { ChangeEvent, useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
+import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
+import { useNavigate } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  DEFAULT_COMPANY_ATTACHMENT_MAX_BYTES,
-  MAX_COMPANY_ATTACHMENT_MAX_BYTES,
+  type AiBillingPolicy,
+  type InteractionResolverGovernance,
+  type IssueThreadInteractionKind,
 } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { useOptionalToastActions } from "../context/ToastContext";
+import { useDeploymentHealth } from "../hooks/useDeploymentHealth";
+import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
+import { sanitizeExternalHttpUrl } from "../lib/sign-in-redirect";
+import { navigateTopLevel } from "@/lib/browserNavigation";
 import { companiesApi } from "../api/companies";
 import { accessApi } from "../api/access";
 import { assetsApi } from "../api/assets";
+import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { Button } from "@/components/ui/button";
-import { Settings, Check, Download, Upload } from "lucide-react";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { NativeSelect } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { SlidersHorizontal } from "lucide-react";
+import {
+  InteractionGovernancePanel,
+  applyGovernanceChange,
+  type GovernanceField,
+  type GovernanceSelectValue,
+} from "../components/InteractionGovernancePanel";
 import { CompanyPatternIcon } from "../components/CompanyPatternIcon";
 import {
   Field,
-  ToggleField,
   HintIcon,
+  ToggleField,
 } from "../components/agent-config-primitives";
+import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
+import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
+import { CompanyByocStorageCard } from "../components/CompanyByocStorageCard";
+import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
-type AgentSnippetInput = {
-  onboardingTextUrl: string;
-  connectionCandidates?: string[] | null;
-  testResolutionUrl?: string | null;
-};
-
-const BYTES_PER_MIB = 1024 * 1024;
-const DEFAULT_COMPANY_ATTACHMENT_MAX_MIB = DEFAULT_COMPANY_ATTACHMENT_MAX_BYTES / BYTES_PER_MIB;
-const MAX_COMPANY_ATTACHMENT_MAX_MIB = MAX_COMPANY_ATTACHMENT_MAX_BYTES / BYTES_PER_MIB;
 export function CompanySettings() {
   const {
     companies,
     selectedCompany,
     selectedCompanyId,
-    setSelectedCompanyId
+    setSelectedCompanyId,
+    loading: companiesLoading = false,
   } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const toastActions = useOptionalToastActions();
+  const health = useDeploymentHealth();
+  const lifecycleAccess = useCompanyLifecycleAccess();
+  const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
+  // Managed hosts can derive the task ID prefix from the company name, so a
+  // rename here also renumbers the existing task IDs.
+  const renameRenumbersPrefix = health?.features?.companyRenameRenumbersPrefix === true;
   // General settings local state
   const [companyName, setCompanyName] = useState("");
   const [description, setDescription] = useState("");
-  const [brandColor, setBrandColor] = useState("");
-  const [attachmentMaxMiB, setAttachmentMaxMiB] = useState(String(DEFAULT_COMPANY_ATTACHMENT_MAX_MIB));
   const [logoUrl, setLogoUrl] = useState("");
   const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
+  const [governance, setGovernance] = useState<InteractionResolverGovernance>({});
 
-  // Sync local state from selected company
+  // Sync local state from the selected company. Keyed on the saved values, not
+  // the company object: the sections that save on change (Hiring, Decisions,
+  // governance, logo) refetch the company list, and that fresh object must not
+  // wipe an unsaved name or description draft.
+  const savedName = selectedCompany?.name ?? null;
+  const savedDescription = selectedCompany?.description ?? "";
+  const savedLogoUrl = selectedCompany?.logoUrl ?? "";
+  const savedGovernance = selectedCompany?.interactionResolverGovernance;
   useEffect(() => {
-    if (!selectedCompany) return;
-    setCompanyName(selectedCompany.name);
-    setDescription(selectedCompany.description ?? "");
-    setBrandColor(selectedCompany.brandColor ?? "");
-    setAttachmentMaxMiB(String(Math.round((selectedCompany.attachmentMaxBytes ?? DEFAULT_COMPANY_ATTACHMENT_MAX_BYTES) / BYTES_PER_MIB)));
-    setLogoUrl(selectedCompany.logoUrl ?? "");
-  }, [selectedCompany]);
-
-  const [inviteError, setInviteError] = useState<string | null>(null);
-  const [inviteSnippet, setInviteSnippet] = useState<string | null>(null);
-  const [snippetCopied, setSnippetCopied] = useState(false);
-  const [snippetCopyDelightId, setSnippetCopyDelightId] = useState(0);
-
-  const attachmentMaxBytes = Number.parseInt(attachmentMaxMiB, 10) * BYTES_PER_MIB;
-  const attachmentMaxValid =
-    Number.isInteger(attachmentMaxBytes)
-    && attachmentMaxBytes >= BYTES_PER_MIB
-    && attachmentMaxBytes <= MAX_COMPANY_ATTACHMENT_MAX_BYTES;
+    if (savedName === null) return;
+    setCompanyName(savedName);
+    setDescription(savedDescription);
+  }, [selectedCompanyId, savedName, savedDescription]);
+  useEffect(() => {
+    if (savedName === null) return;
+    setLogoUrl(savedLogoUrl);
+    setGovernance(savedGovernance ?? {});
+  }, [selectedCompanyId, savedName, savedLogoUrl, savedGovernance]);
 
   const generalDirty =
     !!selectedCompany &&
     (companyName !== selectedCompany.name ||
-      description !== (selectedCompany.description ?? "") ||
-      brandColor !== (selectedCompany.brandColor ?? "") ||
-      attachmentMaxBytes !== (selectedCompany.attachmentMaxBytes ?? DEFAULT_COMPANY_ATTACHMENT_MAX_BYTES));
+      description !== (selectedCompany.description ?? ""));
 
   const generalMutation = useMutation({
     mutationFn: (data: {
       name: string;
       description: string | null;
-      brandColor: string | null;
-      attachmentMaxBytes: number;
     }) => companiesApi.update(selectedCompanyId!, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
@@ -95,58 +114,98 @@ export function CompanySettings() {
     }
   });
 
-  const inviteMutation = useMutation({
-    mutationFn: () =>
-      accessApi.createOpenClawInvitePrompt(selectedCompanyId!),
-    onSuccess: async (invite) => {
-      setInviteError(null);
-      const base = window.location.origin.replace(/\/+$/, "");
-      const onboardingTextLink =
-        invite.onboardingTextUrl ??
-        invite.onboardingTextPath ??
-        `/api/invites/${invite.token}/onboarding.txt`;
-      const absoluteUrl = onboardingTextLink.startsWith("http")
-        ? onboardingTextLink
-        : `${base}${onboardingTextLink}`;
-      setSnippetCopied(false);
-      setSnippetCopyDelightId(0);
-      let snippet: string;
-      try {
-        const manifest = await accessApi.getInviteOnboarding(invite.token);
-        snippet = buildAgentSnippet({
-          onboardingTextUrl: absoluteUrl,
-          connectionCandidates:
-            manifest.onboarding.connectivity?.connectionCandidates ?? null,
-          testResolutionUrl:
-            manifest.onboarding.connectivity?.testResolutionEndpoint?.url ??
-            null
-        });
-      } catch {
-        snippet = buildAgentSnippet({
-          onboardingTextUrl: absoluteUrl,
-          connectionCandidates: null,
-          testResolutionUrl: null
-        });
-      }
-      setInviteSnippet(snippet);
-      try {
-        await navigator.clipboard.writeText(snippet);
-        setSnippetCopied(true);
-        setSnippetCopyDelightId((prev) => prev + 1);
-        setTimeout(() => setSnippetCopied(false), 2000);
-      } catch {
-        /* clipboard may not be available */
-      }
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.sidebarBadges(selectedCompanyId!)
-      });
+  const aiBillingPolicyMutation = useMutation({
+    mutationFn: (aiBillingPolicy: AiBillingPolicy) =>
+      companiesApi.update(selectedCompanyId!, { aiBillingPolicy }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     },
-    onError: (err) => {
-      setInviteError(
-        err instanceof Error ? err.message : "Failed to create invite"
-      );
+  });
+
+  const stopStatusQuery = useQuery({
+    queryKey: ["companies", selectedCompanyId, "stop-status"],
+    queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+    staleTime: (query) =>
+      query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const emergencyStopMutation = useMutation({
+    mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const emergencyResumeMutation = useMutation({
+    mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  // Members populate the default decision owner and budget owner pickers.
+  // Ownerless "Needs You" cards route to the default decision owner's "For
+  // you" list; clearing it sends them to the claimable Unassigned pool
+  // (PAP-749 task 1d-lite). A budget hard stop also goes to the budget owner,
+  // and Company keeps showing it (task 1d).
+  const membersQuery = useQuery({
+    queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
+    queryFn: () => accessApi.listMembers(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  // Each owner saves on change with only its own field, so neither belongs to
+  // the General draft or its "Save changes" button. Waiting for the refetch
+  // keeps the picker on the new owner instead of flashing back to the old one.
+  async function saveDefaultDecisionOwner(defaultDecisionOwnerUserId: string | null) {
+    const company = await companiesApi.update(selectedCompanyId!, { defaultDecisionOwnerUserId });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    return company;
+  }
+
+  async function saveBudgetOwner(budgetOwnerUserId: string | null) {
+    const company = await companiesApi.update(selectedCompanyId!, { budgetOwnerUserId });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    return company;
+  }
+
+  const membersView = useQueryView(membersQuery);
+  const pageReady =
+    !companiesLoading &&
+    (!selectedCompanyId ||
+      !selectedCompany ||
+      (!membersQuery.isLoading && isQueryViewSettled(membersView.kind)));
+  usePageContentReady(pageReady);
+  const memberOptions = (membersQuery.data?.members ?? [])
+    .filter((member) => member.user?.id)
+    .map((member) => (
+      <option key={member.user!.id} value={member.user!.id}>
+        {member.user!.name || member.user!.email || member.user!.id}
+      </option>
+    ));
+
+  const governanceMutation = useMutation({
+    mutationFn: (next: InteractionResolverGovernance) =>
+      companiesApi.update(selectedCompanyId!, { interactionResolverGovernance: next }),
+    onSuccess: (company) => {
+      setGovernance(company.interactionResolverGovernance ?? {});
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
   });
+
+  function handleGovernanceChange(
+    kind: IssueThreadInteractionKind,
+    field: GovernanceField,
+    value: GovernanceSelectValue,
+  ) {
+    const next = applyGovernanceChange(governance, kind, field, value);
+    setGovernance(next);
+    governanceMutation.mutate(next);
+  }
 
   const syncLogoState = (nextLogoUrl: string | null) => {
     setLogoUrl(nextLogoUrl ?? "");
@@ -184,24 +243,45 @@ export function CompanySettings() {
     clearLogoMutation.mutate();
   }
 
-  useEffect(() => {
-    setInviteError(null);
-    setInviteSnippet(null);
-    setSnippetCopied(false);
-    setSnippetCopyDelightId(0);
-  }, [selectedCompanyId]);
-
   const archiveMutation = useMutation({
-    mutationFn: ({
-      companyId,
-      nextCompanyId
-    }: {
-      companyId: string;
-      nextCompanyId: string | null;
-    }) => companiesApi.archive(companyId).then(() => ({ nextCompanyId })),
-    onSuccess: async ({ nextCompanyId }) => {
-      if (nextCompanyId) {
-        setSelectedCompanyId(nextCompanyId);
+    mutationFn: ({ companyId }: { companyId: string }) =>
+      companiesApi.archive(companyId),
+    onSuccess: async (_result, { companyId }) => {
+      // Never stay on the archived company's settings: the only visible
+      // change would be the archive button going inert. Leave for wherever
+      // still makes sense (another active company, the Cloud portfolio, or
+      // the companies list), with a toast naming what happened.
+      const archived = companies.find((company) => company.id === companyId);
+      const archivedName = archived?.name ?? "Organization";
+      const departure = resolveCompanyArchiveDeparture({
+        archivedCompanyId: companyId,
+        companies,
+        cloudPortfolioUrl: sanitizeExternalHttpUrl(health?.features?.organizationPortfolioUrl),
+      });
+      if (departure.kind === "cloud_portfolio") {
+        // The whole organization is on its way to being archived by the
+        // control plane; a full navigation to the Cloud portfolio replaces
+        // this document, so cache invalidation below would never run.
+        navigateTopLevel(departure.url);
+        return;
+      }
+      if (departure.kind === "company") {
+        toastActions?.pushToast({
+          title: `${archivedName} is archived`,
+          body: `Switched to ${departure.company.name}.`,
+          tone: "info",
+          dedupeKey: `company-archive-departure:${companyId}`,
+        });
+        setSelectedCompanyId(departure.company.id);
+        navigate(`/${departure.company.issuePrefix}/dashboard`, { replace: true });
+      } else {
+        toastActions?.pushToast({
+          title: `${archivedName} is archived`,
+          body: "You can unarchive it from this list.",
+          tone: "info",
+          dedupeKey: `company-archive-departure:${companyId}`,
+        });
+        navigate(`/${archived?.issuePrefix ?? ""}/companies`, { replace: true });
       }
       await queryClient.invalidateQueries({
         queryKey: queryKeys.companies.all
@@ -222,7 +302,7 @@ export function CompanySettings() {
   if (!selectedCompany) {
     return (
       <div className="text-sm text-muted-foreground">
-        No company selected. Select a company from the switcher above.
+        No organization selected. Select an organization from the switcher above.
       </div>
     );
   }
@@ -230,42 +310,48 @@ export function CompanySettings() {
   function handleSaveGeneral() {
     generalMutation.mutate({
       name: companyName.trim(),
-      description: description.trim() || null,
-      brandColor: brandColor || null,
-      attachmentMaxBytes
+      description: description.trim() || null
     });
   }
 
   return (
-    <div className="max-w-2xl space-y-6">
+    <div className="max-w-6xl space-y-8">
       <div className="flex items-center gap-2">
-        <Settings className="h-5 w-5 text-muted-foreground" />
-        <h1 className="text-lg font-semibold">Company Settings</h1>
+        <SlidersHorizontal className="h-5 w-5 text-muted-foreground" />
+        <h1 className="text-lg font-semibold">General</h1>
       </div>
 
       {/* General */}
-      <div className="space-y-4">
+      <div className="max-w-2xl space-y-4">
         <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
           General
         </div>
-        <div className="space-y-3 rounded-md border border-border px-4 py-4">
-          <Field label="Company name" hint="The display name for your company.">
+        <div className="space-y-3">
+          <Field label="Organization name" hint="The display name for your organization.">
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              aria-label={uiRefresh ? "Organization name" : undefined}
+              className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
             />
+            {renameRenumbersPrefix && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Renaming can change this company's task ID prefix. Existing task IDs are
+                renumbered and old task links stop resolving.
+              </p>
+            )}
           </Field>
           <Field
             label="Description"
-            hint="Optional description shown in the company profile."
+            hint="Optional description shown in the organization profile."
           >
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              aria-label={uiRefresh ? "Description" : undefined}
+              className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={description}
-              placeholder="Optional company description"
+              placeholder="Optional organization description"
               onChange={(e) => setDescription(e.target.value)}
             />
           </Field>
@@ -273,21 +359,20 @@ export function CompanySettings() {
       </div>
 
       {/* Appearance */}
-      <div className="space-y-4">
+      <div className="max-w-2xl space-y-4">
         <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
           Appearance
         </div>
-        <div className="space-y-3 rounded-md border border-border px-4 py-4">
-          <div className="flex items-start gap-4">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-start gap-4">
             <div className="shrink-0">
               <CompanyPatternIcon
                 companyName={companyName || selectedCompany.name}
                 logoUrl={logoUrl || null}
-                brandColor={brandColor || null}
-                className="rounded-[14px]"
+                className="rounded-(--rad-14)"
               />
             </div>
-            <div className="flex-1 space-y-3">
+            <div className="min-w-0 flex-1 space-y-3">
               <Field
                 label="Logo"
                 hint="Upload a PNG, JPEG, WEBP, GIF, or SVG logo image."
@@ -297,7 +382,8 @@ export function CompanySettings() {
                     type="file"
                     accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
                     onChange={handleLogoFileChange}
-                    className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs"
+                    aria-label={uiRefresh ? "Logo" : undefined}
+                    className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs`}
                   />
                   {logoUrl && (
                     <div className="flex items-center gap-2">
@@ -311,80 +397,18 @@ export function CompanySettings() {
                       </Button>
                     </div>
                   )}
-                  {(logoUploadMutation.isError || logoUploadError) && (
+                  {(logoUploadMutation.error || logoUploadError) && (
                     <span className="text-xs text-destructive">
-                      {logoUploadError ??
-                        (logoUploadMutation.error instanceof Error
-                          ? logoUploadMutation.error.message
-                          : "Logo upload failed")}
+                      {logoUploadError ?? describeError(logoUploadMutation.error).body}
                     </span>
                   )}
-                  {clearLogoMutation.isError && (
+                  {clearLogoMutation.error && (
                     <span className="text-xs text-destructive">
-                      {clearLogoMutation.error.message}
+                      {describeError(clearLogoMutation.error).body}
                     </span>
                   )}
                   {logoUploadMutation.isPending && (
                     <span className="text-xs text-muted-foreground">Uploading logo...</span>
-                  )}
-                </div>
-              </Field>
-              <Field
-                label="Brand color"
-                hint="Sets the hue for the company icon. Leave empty for auto-generated color."
-              >
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={brandColor || "#6366f1"}
-                    onChange={(e) => setBrandColor(e.target.value)}
-                    className="h-8 w-8 cursor-pointer rounded border border-border bg-transparent p-0"
-                  />
-                  <input
-                    type="text"
-                    value={brandColor}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (v === "" || /^#[0-9a-fA-F]{0,6}$/.test(v)) {
-                        setBrandColor(v);
-                      }
-                    }}
-                    placeholder="Auto"
-                    className="w-28 rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm font-mono outline-none"
-                  />
-                  {brandColor && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setBrandColor("")}
-                      className="text-xs text-muted-foreground"
-                    >
-                      Clear
-                    </Button>
-                  )}
-                </div>
-              </Field>
-              <Field
-                label="Attachment size limit"
-                hint={`Accepted range: 1-${MAX_COMPANY_ATTACHMENT_MAX_MIB} MiB.`}
-              >
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      max={MAX_COMPANY_ATTACHMENT_MAX_MIB}
-                      step={1}
-                      value={attachmentMaxMiB}
-                      onChange={(e) => setAttachmentMaxMiB(e.target.value)}
-                      className="w-28 rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
-                    />
-                    <span className="text-xs text-muted-foreground">MiB</span>
-                  </div>
-                  {!attachmentMaxValid && (
-                    <span className="text-xs text-destructive">
-                      Enter a whole number from 1 to {MAX_COMPANY_ATTACHMENT_MAX_MIB}.
-                    </span>
                   )}
                 </div>
               </Field>
@@ -399,32 +423,30 @@ export function CompanySettings() {
           <Button
             size="sm"
             onClick={handleSaveGeneral}
-            disabled={generalMutation.isPending || !companyName.trim() || !attachmentMaxValid}
+            disabled={generalMutation.isPending || !companyName.trim()}
           >
             {generalMutation.isPending ? "Saving..." : "Save changes"}
           </Button>
           {generalMutation.isSuccess && (
             <span className="text-xs text-muted-foreground">Saved</span>
           )}
-          {generalMutation.isError && (
+          {generalMutation.error && (
             <span className="text-xs text-destructive">
-              {generalMutation.error instanceof Error
-                  ? generalMutation.error.message
-                  : "Failed to save"}
+              {describeError(generalMutation.error).body}
             </span>
           )}
         </div>
       )}
 
       {/* Hiring */}
-      <div className="space-y-4" data-testid="company-settings-team-section">
+      <div className="max-w-2xl space-y-4" data-testid="company-settings-team-section">
         <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
           Hiring
         </div>
-        <div className="rounded-md border border-border px-4 py-3">
+        <div>
           <ToggleField
-            label="Require board approval for new hires"
-            hint="New agent hires stay pending until approved by board."
+            label="Require approval for new hires"
+            hint="An authorized user must approve each hire before the agent can run."
             checked={!!selectedCompany.requireBoardApprovalForNewAgents}
             onChange={(v) => settingsMutation.mutate(v)}
             toggleTestId="company-settings-team-approval-toggle"
@@ -432,158 +454,174 @@ export function CompanySettings() {
         </div>
       </div>
 
-      {/* Invites */}
-      <div className="space-y-4" data-testid="company-settings-invites-section">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-          Invites
-        </div>
-        <div className="space-y-3 rounded-md border border-border px-4 py-4">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs text-muted-foreground">
-              Generate an OpenClaw agent invite snippet.
-            </span>
-            <HintIcon text="Creates a short-lived OpenClaw agent invite and renders a copy-ready prompt." />
+      {/* Decisions */}
+      <div className="max-w-2xl space-y-4" data-testid="company-settings-decisions-section">
+        <div className="space-y-1">
+          <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+            Decisions
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              data-testid="company-settings-invites-generate-button"
-              size="sm"
-              onClick={() => inviteMutation.mutate()}
-              disabled={inviteMutation.isPending}
-            >
-              {inviteMutation.isPending
-                ? "Generating..."
-                : "Generate OpenClaw Invite Prompt"}
-            </Button>
-          </div>
-          {inviteError && (
-            <p className="text-sm text-destructive">{inviteError}</p>
-          )}
-          {inviteSnippet && (
-            <div
-              className="rounded-md border border-border bg-muted/30 p-2"
-              data-testid="company-settings-invites-snippet"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs text-muted-foreground">
-                  OpenClaw Invite Prompt
-                </div>
-                {snippetCopied && (
-                  <span
-                    key={snippetCopyDelightId}
-                    className="flex items-center gap-1 text-xs text-green-600 animate-pulse"
-                  >
-                    <Check className="h-3 w-3" />
-                    Copied
-                  </span>
-                )}
-              </div>
-              <div className="mt-1 space-y-1.5">
-                <textarea
-                  data-testid="company-settings-invites-snippet-textarea"
-                  className="h-[28rem] w-full rounded-md border border-border bg-background px-2 py-1.5 font-mono text-xs outline-none"
-                  value={inviteSnippet}
-                  readOnly
-                />
-                <div className="flex justify-end">
-                  <Button
-                    data-testid="company-settings-invites-copy-button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(inviteSnippet);
-                        setSnippetCopied(true);
-                        setSnippetCopyDelightId((prev) => prev + 1);
-                        setTimeout(() => setSnippetCopied(false), 2000);
-                      } catch {
-                        /* clipboard may not be available */
-                      }
-                    }}
-                  >
-                    {snippetCopied ? "Copied snippet" : "Copy snippet"}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
+          <p className="text-xs text-muted-foreground">
+            Each owner saves as soon as you choose it.
+          </p>
         </div>
+        {membersView.kind === "error" ? <QueryErrorState error={membersView.error} onRetry={membersView.retry} /> : null}
+        <DecisionOwnerField
+          label="Default decision owner"
+          hint="When a card needs a person but has no explicit owner, it goes to this user's For you list. Leave as Unassigned to keep ownerless cards in the claimable pool."
+          testId="company-settings-default-decision-owner"
+          unsetLabel="Unassigned (no default owner)"
+          savedUserId={selectedCompany.defaultDecisionOwnerUserId ?? null}
+          memberOptions={memberOptions}
+          membersLoading={membersQuery.isLoading}
+          fallbackError="Couldn't save the default decision owner."
+          save={saveDefaultDecisionOwner}
+        />
+        <DecisionOwnerField
+          label="Budget owner"
+          hint="A budget hard stop also goes to this user's For you list, with Raise limit and Keep paused. The Company view still shows it to every operator."
+          testId="company-settings-budget-owner"
+          unsetLabel="No budget owner (Company view only)"
+          savedUserId={selectedCompany.budgetOwnerUserId ?? null}
+          memberOptions={memberOptions}
+          membersLoading={membersQuery.isLoading}
+          fallbackError="Couldn't save the budget owner."
+          save={saveBudgetOwner}
+        />
       </div>
 
-      {/* Import / Export */}
-      <div className="space-y-4">
-        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-          Company Packages
-        </div>
-        <div className="rounded-md border border-border px-4 py-4">
-          <p className="text-sm text-muted-foreground">
-            Import and export have moved to dedicated pages accessible from the{" "}
-            <a href="/org" className="underline hover:text-foreground">Org Chart</a> header.
-          </p>
-          <div className="mt-3 flex items-center gap-2">
-            <Button size="sm" variant="outline" asChild>
-              <a href="/company/export">
-                <Download className="mr-1.5 h-3.5 w-3.5" />
-                Export
-              </a>
-            </Button>
-            <Button size="sm" variant="outline" asChild>
-              <a href="/company/import">
-                <Upload className="mr-1.5 h-3.5 w-3.5" />
-                Import
-              </a>
-            </Button>
-          </div>
-        </div>
+      {/* Interaction governance. Held to the form column like the sections
+          above; the wrapper scrolls rather than letting the policy grid push
+          past the column when the content area is narrow. The padding keeps
+          the selects' focus rings inside the scroll box, and the negative
+          inline margin keeps the panel aligned with the other sections. */}
+      <div
+        className="-mx-1 min-w-0 max-w-2xl overflow-x-auto p-1"
+        data-testid="company-settings-interaction-governance-frame"
+      >
+        <InteractionGovernancePanel
+          governance={governance}
+          onChange={handleGovernanceChange}
+          isPending={governanceMutation.isPending}
+          errorMessage={governanceMutation.error ? describeError(governanceMutation.error).body : null}
+        />
       </div>
+      <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
+
+      <CompanyAiBillingPolicyCard
+        companyName={selectedCompany.name}
+        policy={selectedCompany.aiBillingPolicy ?? "allow_paid"}
+        onChangePolicy={(nextPolicy) => aiBillingPolicyMutation.mutate(nextPolicy)}
+        isSaving={aiBillingPolicyMutation.isPending}
+        error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
+      />
+
+      <CompanyByocStorageCard
+        key={selectedCompanyId!}
+        companyId={selectedCompanyId!}
+      />
+
+      {stopStatusQuery.data ? (
+        <CompanyEmergencyStopCard
+          companyName={selectedCompany.name}
+          status={stopStatusQuery.data}
+          onEmergencyStop={(reason) => emergencyStopMutation.mutate(reason)}
+          onResume={() => emergencyResumeMutation.mutate()}
+          onRefresh={() => stopStatusQuery.refetch()}
+          isStopping={emergencyStopMutation.isPending}
+          isResuming={emergencyResumeMutation.isPending}
+          isRefreshing={stopStatusQuery.isFetching}
+          error={
+            emergencyStopMutation.error
+              ? describeError(emergencyStopMutation.error).body
+              : emergencyResumeMutation.error
+                ? describeError(emergencyResumeMutation.error).body
+                : null
+          }
+        />
+      ) : stopStatusQuery.isLoading ? (
+        <div className="space-y-4" data-testid="company-emergency-stop-skeleton" aria-hidden="true">
+          <Card className="overflow-hidden border-border">
+            <CardHeader className="px-5 pt-5 pb-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Skeleton className="h-3.5 w-32" />
+                    <Skeleton className="h-5 w-16 rounded-full" />
+                  </div>
+                  <Skeleton className="h-6 w-44" />
+                  <Skeleton className="h-4 w-96 max-w-full" />
+                </div>
+                <Skeleton className="h-8 w-36 rounded-md" />
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4 px-5 pb-5">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Skeleton className="h-4 w-40" />
+                  <Skeleton className="h-7 w-28 rounded-md" />
+                </div>
+                <div className="divide-y divide-border/60 rounded-xl border border-border/70">
+                  {Array.from({ length: 5 }).map((_, index) => (
+                    <div
+                      key={index}
+                      data-testid="company-emergency-stop-skeleton-row"
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                    >
+                      <Skeleton className="h-4 w-56 max-w-full" />
+                      <Skeleton className="h-4 w-28 shrink-0" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
+
+      <InstanceGeneralSettings embedded />
 
       {/* Danger Zone */}
       <div className="space-y-4">
         <div className="text-xs font-medium text-destructive uppercase tracking-wide">
           Danger Zone
         </div>
-        <div className="space-y-3 rounded-md border border-destructive/40 bg-destructive/5 px-4 py-4">
+        <div className="space-y-3 bg-destructive/5 px-4 py-4">
           <p className="text-sm text-muted-foreground">
-            Archive this company to hide it from the sidebar. This persists in
-            the database.
+            Archive this organization to stop its agents, cancel their running
+            work and hide it from the sidebar. Its data is kept.
           </p>
+          {lifecycleAccess.isKnown && !canArchive && (
+            <p className="text-sm text-muted-foreground">
+              Only an organization owner or admin can archive this organization.
+            </p>
+          )}
           <div className="flex items-center gap-2">
             <Button
               size="sm"
               variant="destructive"
               disabled={
+                !canArchive ||
                 archiveMutation.isPending ||
                 selectedCompany.status === "archived"
               }
               onClick={() => {
                 if (!selectedCompanyId) return;
                 const confirmed = window.confirm(
-                  `Archive company "${selectedCompany.name}"? It will be hidden from the sidebar.`
+                  `Archive organization "${selectedCompany.name}"? Its agents stop, their running work is cancelled, and it is hidden from the sidebar. Its data is kept.`
                 );
                 if (!confirmed) return;
-                const nextCompanyId =
-                  companies.find(
-                    (company) =>
-                      company.id !== selectedCompanyId &&
-                      company.status !== "archived"
-                  )?.id ?? null;
-                archiveMutation.mutate({
-                  companyId: selectedCompanyId,
-                  nextCompanyId
-                });
+                archiveMutation.mutate({ companyId: selectedCompanyId });
               }}
             >
               {archiveMutation.isPending
                 ? "Archiving..."
                 : selectedCompany.status === "archived"
                 ? "Already archived"
-                : "Archive company"}
+                : "Archive organization"}
             </Button>
-            {archiveMutation.isError && (
+            {archiveMutation.error && (
               <span className="text-xs text-destructive">
-                {archiveMutation.error instanceof Error
-                  ? archiveMutation.error.message
-                  : "Failed to archive company"}
+                {describeError(archiveMutation.error).body}
               </span>
             )}
           </div>
@@ -593,116 +631,76 @@ export function CompanySettings() {
   );
 }
 
-function buildAgentSnippet(input: AgentSnippetInput) {
-  const candidateUrls = buildCandidateOnboardingUrls(input);
-  const resolutionTestUrl = buildResolutionTestUrl(input);
+/**
+ * One Decisions owner picker. It saves on change, on its own, so the page's
+ * General "Save changes" never carries it. A real `<label htmlFor>` names the
+ * select, and the line under it reports saving, saved, or the server's error
+ * (for example the 422 for an owner who is not an active member).
+ */
+function DecisionOwnerField({
+  label,
+  hint,
+  testId,
+  unsetLabel,
+  savedUserId,
+  memberOptions,
+  membersLoading,
+  fallbackError,
+  save,
+}: {
+  label: string;
+  hint: string;
+  testId: string;
+  unsetLabel: string;
+  savedUserId: string | null;
+  memberOptions: ReactNode;
+  membersLoading: boolean;
+  fallbackError: string;
+  save: (userId: string | null) => Promise<unknown>;
+}) {
+  const controlId = useId();
+  const errorId = `${controlId}-error`;
+  const mutation = useMutation({
+    mutationFn: save,
+    // Quick successive picks save in order, so the last choice is what sticks.
+    scope: { id: `company-settings:${testId}` },
+  });
+  // Show the choice while it saves. Otherwise show what the server holds, so
+  // a rejected owner snaps back beside its error.
+  const value = mutation.isPending ? (mutation.variables ?? "") : (savedUserId ?? "");
+  const errorMessage = mutation.error ? describeError(mutation.error).body ?? fallbackError : null;
 
-  const candidateList =
-    candidateUrls.length > 0
-      ? candidateUrls.map((u) => `- ${u}`).join("\n")
-      : "- (No candidate URLs available yet.)";
-
-  const connectivityBlock =
-    candidateUrls.length === 0
-      ? `No candidate URLs are available. Ask your user to configure a reachable hostname in Paperclip, then retry.
-Suggested steps:
-- choose a hostname that resolves to the Paperclip host from your runtime
-- run: pnpm paperclipai allowed-hostname <host>
-- restart Paperclip
-- verify with: curl -fsS http://<host>:3100/api/health
-- regenerate this invite snippet`
-      : `If none are reachable, ask your user to add a reachable hostname in Paperclip, restart, and retry.
-Suggested command:
-- pnpm paperclipai allowed-hostname <host>
-Then verify with: curl -fsS <base-url>/api/health`;
-
-  const resolutionLine = resolutionTestUrl
-    ? `\nYou MUST test Paperclip-to-gateway reachability, call: ${resolutionTestUrl}?url=<urlencoded-gateway-url> (using the hostname that worked above). Do not assume your 172.x is necessarily reachable from Paperclip. Test it. `
-    : "";
-
-  return `You're invited to join a Paperclip organization.
-
-The URLs you should try are:
-${candidateList}
-
-Connectivity guidance:
-If you are running on a different machine than Paperclip, Paperclip must be reachable at one of the hostnames used above.
-Verify the hostname works from your runtime with: GET <base-url>/api/health
-
-${connectivityBlock}
-
-For your "agentName", just use your own agent name (OpenClaw or whatever your name is) and send it directly.
-You also need to send a gateway URL that Paperclip can access. Check your config and include that URL.${resolutionLine}
-
----
-
-This onboarding flow is for OpenClaw Gateway.
-When you submit the join request, use:
-- \`adapterType: "openclaw_gateway"\`
-- \`agentDefaultsPayload.url\` as your \`ws://\` or \`wss://\` gateway URL
-- \`agentDefaultsPayload.headers["x-openclaw-token"]\` with your gateway token
-- (legacy accepted) \`agentDefaultsPayload.headers["x-openclaw-auth"]\`
-- Keep device auth enabled (recommended). If \`devicePrivateKeyPem\` is omitted, Paperclip will generate and persist one during join so pairing approvals remain stable.
-- Only use \`disableDeviceAuth=true\` for special environments where pairing cannot be completed.
-
-Do NOT use \`/v1/responses\` or \`/hooks/*\` in this join flow.
-
-Before you do anything, please respond to your user that you understand the instructions and you're going to work on them. Then do the step above in another session called "paperclip-onboarding" and then tell your user when you're done. Update your user in intermediate steps along the way so they know what's going on.
-
-Then after you've connected to Paperclip (exchanged keys etc.) you MUST review and follow the onboarding instructions in onboarding.txt they give you.
-
-`;
-}
-
-function buildCandidateOnboardingUrls(input: AgentSnippetInput): string[] {
-  const candidates = (input.connectionCandidates ?? [])
-    .map((candidate) => candidate.trim())
-    .filter(Boolean);
-  const urls = new Set<string>();
-  let onboardingUrl: URL | null = null;
-
-  try {
-    onboardingUrl = new URL(input.onboardingTextUrl);
-    urls.add(onboardingUrl.toString());
-  } catch {
-    const trimmed = input.onboardingTextUrl.trim();
-    if (trimmed) {
-      urls.add(trimmed);
-    }
-  }
-
-  if (!onboardingUrl) {
-    for (const candidate of candidates) {
-      urls.add(candidate);
-    }
-    return Array.from(urls);
-  }
-
-  const onboardingPath = `${onboardingUrl.pathname}${onboardingUrl.search}`;
-  for (const candidate of candidates) {
-    try {
-      const base = new URL(candidate);
-      urls.add(`${base.origin}${onboardingPath}`);
-    } catch {
-      urls.add(candidate);
-    }
-  }
-
-  return Array.from(urls);
-}
-
-function buildResolutionTestUrl(input: AgentSnippetInput): string | null {
-  const explicit = input.testResolutionUrl?.trim();
-  if (explicit) return explicit;
-
-  try {
-    const onboardingUrl = new URL(input.onboardingTextUrl);
-    const testPath = onboardingUrl.pathname.replace(
-      /\/onboarding\.txt$/,
-      "/test-resolution"
-    );
-    return `${onboardingUrl.origin}${testPath}`;
-  } catch {
-    return null;
-  }
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center gap-1.5">
+        <label htmlFor={controlId} className="text-xs text-muted-foreground">
+          {label}
+        </label>
+        <HintIcon text={hint} />
+      </div>
+      <NativeSelect
+        id={controlId}
+        data-testid={testId}
+        value={value}
+        // Not disabled while saving: disabling would drop keyboard focus.
+        disabled={membersLoading}
+        aria-busy={mutation.isPending || undefined}
+        aria-invalid={errorMessage ? true : undefined}
+        aria-describedby={errorMessage ? errorId : undefined}
+        onChange={(event) => mutation.mutate(event.target.value === "" ? null : event.target.value)}
+      >
+        <option value="">{unsetLabel}</option>
+        {memberOptions}
+      </NativeSelect>
+      {errorMessage ? (
+        <p id={errorId} role="alert" className="text-xs text-destructive">
+          {errorMessage}
+        </p>
+      ) : (
+        <p role="status" className="min-h-4 text-xs text-muted-foreground">
+          {mutation.isPending ? "Saving…" : mutation.isSuccess ? "Saved" : null}
+        </p>
+      )}
+    </div>
+  );
 }

@@ -62,10 +62,19 @@ vi.mock("../services/index.js", () => ({
   workspaceOperationService: () => ({}),
   accessService: () => ({
     canUser: vi.fn(),
+    decide: vi.fn(async (input: { action: string }) => ({
+      allowed: ["project:read", "issue:read"].includes(input.action),
+      action: input.action,
+      reason: ["project:read", "issue:read"].includes(input.action) ? "allow_explicit_grant" : "deny_missing_grant",
+      explanation: ["project:read", "issue:read"].includes(input.action) ? "Allowed by test default." : "Missing permission.",
+    })),
     hasPermission: vi.fn(),
   }),
   agentService: () => ({
     getById: vi.fn(),
+  }),
+  companySkillService: () => ({
+    completeTestRunForIssue: vi.fn(async () => null),
   }),
   executionWorkspaceService: () => ({}),
   goalService: () => ({
@@ -75,6 +84,7 @@ vi.mock("../services/index.js", () => ({
   heartbeatService: () => ({
     getRun: vi.fn(),
     getActiveRunForAgent: vi.fn(),
+    getQueuedAssignmentRunForIssue: vi.fn(),
   }),
   issueApprovalService: () => ({
     listApprovalsForIssue: vi.fn(),
@@ -84,9 +94,24 @@ vi.mock("../services/index.js", () => ({
     getActiveForIssue: vi.fn(async () => null),
     listActiveForIssues: vi.fn(async () => new Map()),
   }),
+  issueThreadInteractionService: () => ({
+    listForIssue: vi.fn(async () => []),
+    expireRequestConfirmationsSupersededByComment: vi.fn(async () => []),
+    expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
+  }),
   documentService: () => ({}),
+  documentAnnotationService: () => ({ remapOpenThreadsForDocument: async () => [] }),
   routineService: () => ({}),
   workProductService: () => ({}),
+}));
+
+vi.mock("../services/activity-log.js", async () => ({
+  ...await vi.importActual<typeof import("../services/activity-log.js")>("../services/activity-log.js"),
+  persistActivity: async (db: unknown, input: unknown) => {
+    await mockLogActivity(db, input);
+    return { activity: { id: "activity" }, publication: null };
+  },
+  publishActivity: vi.fn(),
 }));
 
 vi.mock("../services/environments.js", () => ({
@@ -99,6 +124,10 @@ vi.mock("../services/secrets.js", () => ({
 
 vi.mock("../services/issue-assignment-wakeup.js", () => ({
   queueIssueAssignmentWakeup: vi.fn(),
+}));
+
+vi.mock("../services/fast-responses.js", () => ({
+  enqueueFastResponse: vi.fn(async () => undefined),
 }));
 
 function buildApp(routerFactory: (app: express.Express) => void) {
@@ -122,14 +151,14 @@ let issueServer: Server | null = null;
 
 function createProjectApp() {
   projectServer ??= buildApp((expressApp) => {
-    expressApp.use("/api", projectRoutes({} as any));
+    expressApp.use("/api", projectRoutes({ transaction: async (effect: (tx: unknown) => unknown) => effect({}) } as any));
   }).listen(0);
   return projectServer;
 }
 
 function createIssueApp() {
   issueServer ??= buildApp((expressApp) => {
-    expressApp.use("/api", issueRoutes({} as any, {} as any));
+    expressApp.use("/api", issueRoutes({ transaction: async (effect: (tx: unknown) => unknown) => effect({}) } as any, {} as any));
   }).listen(0);
   return issueServer;
 }
@@ -146,7 +175,7 @@ async function closeServer(server: Server | null) {
   });
 }
 
-describe.sequential("execution environment route guards", () => {
+describe("execution environment route guards", () => {
   afterAll(async () => {
     await closeServer(projectServer);
     await closeServer(issueServer);
@@ -170,7 +199,6 @@ describe.sequential("execution environment route guards", () => {
     mockCompanyService.getById.mockReset();
     mockCompanyService.getById.mockResolvedValue({
       id: "company-1",
-      attachmentMaxBytes: 10 * 1024 * 1024,
     });
     mockEnvironmentService.getById.mockReset();
     mockIssueReferenceService.deleteDocumentSource.mockClear();
@@ -184,17 +212,12 @@ describe.sequential("execution environment route guards", () => {
     mockLogActivity.mockReset();
   });
 
-  it("accepts sandbox environments on project create", async () => {
-    mockEnvironmentService.getById.mockResolvedValue({
-      id: sandboxEnvironmentId,
-      companyId: "company-1",
-      driver: "sandbox",
-      config: { provider: "fake-plugin" },
-    });
+  it("ignores a stale legacy policy environment on project create", async () => {
+    mockEnvironmentService.getById.mockResolvedValue(null);
     mockProjectService.create.mockResolvedValue({
       id: "project-1",
       companyId: "company-1",
-      name: "Sandboxed Project",
+      name: "Legacy Project",
       status: "backlog",
     });
     const app = createProjectApp();
@@ -202,35 +225,31 @@ describe.sequential("execution environment route guards", () => {
     const res = await request(app)
       .post("/api/companies/company-1/projects")
       .send({
-        name: "Sandboxed Project",
+        name: "Legacy Project",
         executionWorkspacePolicy: {
           enabled: true,
           environmentId: sandboxEnvironmentId,
         },
       });
 
-    expect(res.status).not.toBe(422);
+    expect(res.status).toBe(201);
+    expect(mockEnvironmentService.getById).not.toHaveBeenCalled();
     expect(mockProjectService.create).toHaveBeenCalled();
   });
 
-  it("accepts sandbox environments on project update", async () => {
+  it("ignores a stale legacy policy environment on project update", async () => {
     mockProjectService.getById.mockResolvedValue({
       id: "project-1",
       companyId: "company-1",
-      name: "Sandboxed Project",
+      name: "Legacy Project",
       status: "backlog",
       archivedAt: null,
     });
-    mockEnvironmentService.getById.mockResolvedValue({
-      id: sandboxEnvironmentId,
-      companyId: "company-1",
-      driver: "sandbox",
-      config: { provider: "fake-plugin" },
-    });
+    mockEnvironmentService.getById.mockResolvedValue(null);
     mockProjectService.update.mockResolvedValue({
       id: "project-1",
       companyId: "company-1",
-      name: "Sandboxed Project",
+      name: "Legacy Project",
       status: "backlog",
     });
     const app = createProjectApp();
@@ -244,7 +263,8 @@ describe.sequential("execution environment route guards", () => {
         },
       });
 
-    expect(res.status).not.toBe(422);
+    expect(res.status).toBe(200);
+    expect(mockEnvironmentService.getById).not.toHaveBeenCalled();
     expect(mockProjectService.update).toHaveBeenCalled();
   });
 

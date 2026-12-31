@@ -23,6 +23,11 @@ import { NotFoundPage } from "./NotFound";
  * @see doc/plugins/PLUGIN_SPEC.md §24.4 — Company-Context Plugin Page
  */
 export function PluginPage() {
+  const { pluginId, pluginRoutePath } = useParams<{ pluginId?: string; pluginRoutePath?: string }>();
+  return <PluginPageContent key={`${pluginId ?? ""}/${pluginRoutePath ?? ""}`} />;
+}
+
+function PluginPageContent() {
   const params = useParams<{
     companyPrefix?: string;
     pluginId?: string;
@@ -51,10 +56,11 @@ export function PluginPage() {
     [companies, resolvedCompanyId],
   );
 
-  const { data: contributions } = useQuery({
+  const { data: contributions, isFetching } = useQuery({
     queryKey: queryKeys.plugins.uiContributions,
     queryFn: () => pluginsApi.listUiContributions(),
     enabled: !!resolvedCompanyId && (!!pluginId || !!pluginRoutePath),
+    refetchOnMount: "always",
   });
 
   const pageSlot = useMemo(() => {
@@ -119,7 +125,7 @@ export function PluginPage() {
       return;
     }
     setBreadcrumbs([
-      { label: "Plugins", href: "/instance/settings/plugins" },
+      { label: "System plugins", href: "/company/settings/instance/plugins" },
       { label: pageSlot.pluginDisplayName },
     ]);
   }, [pageSlot, pluginRouteSplat, setBreadcrumbs, routeSidebarActive]);
@@ -130,12 +136,12 @@ export function PluginPage() {
     }
     return (
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">Select a company to view this page.</p>
+        <p className="text-sm text-muted-foreground">Select an organization to view this page.</p>
       </div>
     );
   }
 
-  if (!contributions) {
+  if (!contributions || (!pageSlot && isFetching)) {
     return <div className="text-sm text-muted-foreground">Loading…</div>;
   }
 
@@ -157,7 +163,9 @@ export function PluginPage() {
       return <NotFoundPage scope="board" />;
     }
     // No page slot: redirect to plugin settings where plugin info is always shown
-    const settingsPath = pluginId ? `/instance/settings/plugins/${pluginId}` : "/instance/settings/plugins";
+    const settingsPath = pluginId
+      ? `/company/settings/instance/plugins/${pluginId}`
+      : "/company/settings/instance/plugins";
     return <Navigate to={settingsPath} replace />;
   }
 
@@ -176,7 +184,7 @@ export function PluginPage() {
       <PluginSlotMount
         slot={pageSlot}
         context={context}
-        className="min-h-[200px]"
+        className="min-h-(--sz-200px)"
         missingBehavior="placeholder"
       />
     </div>

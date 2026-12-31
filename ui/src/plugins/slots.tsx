@@ -21,14 +21,16 @@
 import {
   Component,
   createElement,
+  useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ErrorInfo,
   type ReactNode,
   type ComponentType,
 } from "react";
+import { ensurePluginBridge } from "./bridge-loader";
+import * as ReactModule from "react";
 import { useQuery } from "@tanstack/react-query";
 import type {
   PluginLauncherDeclaration,
@@ -38,23 +40,15 @@ import type {
 } from "@paperclipai/shared";
 import { pluginsApi, type PluginUiContribution } from "@/api/plugins";
 import { authApi } from "@/api/auth";
+import { describeError, isTransientError } from "@/api/errors";
+import { queryViewKind } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
-import {
-  PluginBridgeContext,
-  type PluginHostContext,
-} from "./bridge";
+import { PluginBridgeContext } from "./bridge";
+import { slotContextToHostContext, type PluginSlotContext } from "./slotContext";
+import { PluginWebComponentMount } from "./webComponentMount";
 
-export type PluginSlotContext = {
-  companyId?: string | null;
-  companyPrefix?: string | null;
-  projectId?: string | null;
-  entityId?: string | null;
-  entityType?: PluginUiSlotEntityType | null;
-  /** Parent entity ID for nested slots (e.g. comment annotations within an issue). */
-  parentEntityId?: string | null;
-  projectRef?: string | null;
-};
+export type { PluginSlotContext };
 
 export type ResolvedPluginSlot = PluginUiSlotDeclaration & {
   pluginId: string;
@@ -107,15 +101,31 @@ export type RegisteredPluginComponent =
 
 type SlotFilters = {
   slotTypes: PluginUiSlotType[];
+  taskSidePanel?: boolean;
+  chatEmbed?: boolean;
   entityType?: PluginUiSlotEntityType | null;
   companyId?: string | null;
+  pluginRef?: string | null;
   enabled?: boolean;
 };
 
 type UsePluginSlotsResult = {
+  /** The last loaded slots. Kept through a transient failure so chrome never disappears. */
   slots: ResolvedPluginSlot[];
+  /** True while nothing has loaded yet, including while reconnecting after an outage. */
   isLoading: boolean;
+  isDiscoveryLoading: boolean;
+  /** True when the discovery request itself failed (including exhausted transient/429 failures). */
+  hasDiscoveryFailure: boolean;
+  isSlotLoading: (pluginIdOrKey?: string | null) => boolean;
+  /**
+   * Readable copy for a non-transient failure (`describeError`), or null. A
+   * transient failure never sets this: outlets collapse or render the last
+   * loaded slots, and the app-level connection banner explains the outage.
+   */
   errorMessage: string | null;
+  error: unknown;
+  retry: () => void;
 };
 
 /**
@@ -123,18 +133,32 @@ type UsePluginSlotsResult = {
  * Keys are `${pluginKey}:${exportName}` to match manifest slot declarations.
  */
 const registry = new Map<string, RegisteredPluginComponent>();
+const registryListeners = new Set<() => void>();
 
 function buildRegistryKey(pluginKey: string, exportName: string): string {
   return `${pluginKey}:${exportName}`;
 }
 
-function requiresEntityType(slotType: PluginUiSlotType): boolean {
-  return slotType === "detailTab" || slotType === "taskDetailView" || slotType === "contextMenuItem" || slotType === "commentAnnotation" || slotType === "commentContextMenuItem" || slotType === "projectSidebarItem" || slotType === "toolbarButton";
+function notifyRegistryListeners(): void {
+  for (const listener of registryListeners) {
+    listener();
+  }
 }
 
-function getErrorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return "Unknown error";
+function usePluginRegistrySubscription(): void {
+  const [, forceRerender] = useState(0);
+
+  useEffect(() => {
+    const listener = () => forceRerender((tick) => tick + 1);
+    registryListeners.add(listener);
+    return () => {
+      registryListeners.delete(listener);
+    };
+  }, []);
+}
+
+function requiresEntityType(slotType: PluginUiSlotType): boolean {
+  return slotType === "detailTab" || slotType === "taskDetailView" || slotType === "contextMenuItem" || slotType === "commentAnnotation" || slotType === "commentContextMenuItem" || slotType === "projectSidebarItem" || slotType === "toolbarButton";
 }
 
 /**
@@ -149,6 +173,7 @@ export function registerPluginReactComponent(
     kind: "react",
     component,
   });
+  notifyRegistryListeners();
 }
 
 /**
@@ -163,6 +188,7 @@ export function registerPluginWebComponent(
     kind: "web-component",
     tagName,
   });
+  notifyRegistryListeners();
 }
 
 function resolveRegisteredComponent(slot: ResolvedPluginSlot): RegisteredPluginComponent | null {
@@ -174,6 +200,24 @@ export function resolveRegisteredPluginComponent(
   exportName: string,
 ): RegisteredPluginComponent | null {
   return registry.get(buildRegistryKey(pluginKey, exportName)) ?? null;
+}
+
+function isRegisterablePluginExport(exported: unknown): boolean {
+  return typeof exported === "function" || typeof exported === "string";
+}
+
+function collectRegisterableExportNames(
+  mod: Record<string, unknown>,
+  declaredExports: Set<string>,
+): Set<string> {
+  const exportNames = new Set(declaredExports);
+  for (const [exportName, exported] of Object.entries(mod)) {
+    if (exportName === "default") continue;
+    if (isRegisterablePluginExport(exported)) {
+      exportNames.add(exportName);
+    }
+  }
+  return exportNames;
 }
 
 // ---------------------------------------------------------------------------
@@ -244,32 +288,46 @@ function applyJsxRuntimeKey(
   return { ...(props ?? {}), key };
 }
 
+function createReactShimSource(reactModule: object): string {
+  const exportNames = Object.keys(reactModule)
+    .filter((name) => name !== "default" && /^[A-Za-z_$][\w$]*$/.test(name))
+    .sort();
+  const namedExports = exportNames
+    .map((name) => `        export const ${name} = R.${name};`)
+    .join("\n");
+
+  return `
+        const R = globalThis.__paperclipPluginBridge__?.react;
+        if (!R) {
+          throw new Error("Paperclip plugin React runtime is not initialized.");
+        }
+        export default R;
+${namedExports}
+      `;
+}
+
 function getShimBlobUrl(specifier: "react" | "react-dom" | "react-dom/client" | "react/jsx-runtime" | "sdk-ui"): string {
   if (shimBlobUrls[specifier]) return shimBlobUrls[specifier];
 
   let source: string;
   switch (specifier) {
     case "react":
-      source = `
-        const R = globalThis.__paperclipPluginBridge__?.react;
-        export default R;
-        const { useState, useEffect, useCallback, useMemo, useRef, useContext,
-          createContext, createElement, Fragment, Component, forwardRef,
-          memo, lazy, Suspense, StrictMode, cloneElement, Children,
-          isValidElement, createRef } = R;
-        export { useState, useEffect, useCallback, useMemo, useRef, useContext,
-          createContext, createElement, Fragment, Component, forwardRef,
-          memo, lazy, Suspense, StrictMode, cloneElement, Children,
-          isValidElement, createRef };
-      `;
+      source = createReactShimSource(ReactModule);
       break;
     case "react/jsx-runtime":
+      // Prefer the host's real jsx runtime: rebuilding jsx/jsxs on top of
+      // createElement(type, { children }) drops React's static-children
+      // marking, so dev React emits "unique key" warnings for every
+      // multi-child element rendered by a plugin component.
       source = `
-        const R = globalThis.__paperclipPluginBridge__?.react;
+        const BRIDGE = globalThis.__paperclipPluginBridge__;
+        const RUNTIME = BRIDGE?.reactJsxRuntime;
+        const R = BRIDGE?.react;
         const withKey = ${applyJsxRuntimeKey.toString()};
-        export const jsx = (type, props, key) => R.createElement(type, withKey(props, key));
-        export const jsxs = (type, props, key) => R.createElement(type, withKey(props, key));
-        export const Fragment = R.Fragment;
+        const fallbackJsx = (type, props, key) => R.createElement(type, withKey(props, key));
+        export const jsx = RUNTIME?.jsx ?? fallbackJsx;
+        export const jsxs = RUNTIME?.jsxs ?? fallbackJsx;
+        export const Fragment = RUNTIME?.Fragment ?? R.Fragment;
       `;
       break;
     case "react-dom":
@@ -289,7 +347,7 @@ function getShimBlobUrl(specifier: "react" | "react-dom" | "react-dom/client" | 
             throw new Error('Paperclip plugin UI runtime is not initialized for "' + name + '". Ensure the host loaded the plugin bridge before rendering this UI module.');
           };
         }
-        const { usePluginData, usePluginAction, useHostContext, useHostLocation, useHostNavigation, usePluginStream, usePluginToast } = SDK;
+        const { usePluginData, usePluginAction, useHostContext, useHostLocation, useHostNavigation, usePluginStream, usePluginToast, copyTextToClipboard } = SDK;
         const MetricCard = SDK.MetricCard ?? missing("MetricCard");
         const StatusBadge = SDK.StatusBadge ?? missing("StatusBadge");
         const DataTable = SDK.DataTable ?? missing("DataTable");
@@ -307,7 +365,7 @@ function getShimBlobUrl(specifier: "react" | "react-dom" | "react-dom/client" | 
         const AssigneePicker = SDK.AssigneePicker ?? missing("AssigneePicker");
         const ProjectPicker = SDK.ProjectPicker ?? missing("ProjectPicker");
         const ManagedRoutinesList = SDK.ManagedRoutinesList ?? missing("ManagedRoutinesList");
-        export { usePluginData, usePluginAction, useHostContext, useHostLocation, useHostNavigation, usePluginStream, usePluginToast, MetricCard, StatusBadge, DataTable, TimeseriesChart, MarkdownBlock, MarkdownEditor, KeyValueList, ActionBar, LogView, JsonTree, Spinner, ErrorBoundary, FileTree, IssuesList, AssigneePicker, ProjectPicker, ManagedRoutinesList };
+        export { usePluginData, usePluginAction, useHostContext, useHostLocation, useHostNavigation, usePluginStream, usePluginToast, copyTextToClipboard, MetricCard, StatusBadge, DataTable, TimeseriesChart, MarkdownBlock, MarkdownEditor, KeyValueList, ActionBar, LogView, JsonTree, Spinner, ErrorBoundary, FileTree, IssuesList, AssigneePicker, ProjectPicker, ManagedRoutinesList };
       `;
       break;
   }
@@ -363,9 +421,11 @@ function rewriteBareSpecifiers(source: string): string {
  * Fetch, rewrite, and import a plugin UI module.
  *
  * @param url - The URL to the plugin's UI entry module
+ * @param pluginKey - The plugin's key, recorded for error attribution
  * @returns The module's exports
  */
-async function importPluginModule(url: string): Promise<Record<string, unknown>> {
+async function importPluginModule(url: string, pluginKey: string): Promise<Record<string, unknown>> {
+  await ensurePluginBridge();
   // Check if the bridge registry is available. If not, fall back to direct
   // import (which will fail on bare specifiers but won't crash the loader).
   if (!globalThis.__paperclipPluginBridge__) {
@@ -446,7 +506,7 @@ async function loadPluginModule(contribution: PluginUiContribution): Promise<voi
     try {
       // Dynamic ESM import of the plugin's UI entry module with
       // bare-specifier rewriting for host-provided dependencies.
-      const mod: Record<string, unknown> = await importPluginModule(url);
+      const mod: Record<string, unknown> = await importPluginModule(url, pluginKey);
 
       // Collect the set of export names declared across all UI contributions so
       // we only register what the manifest advertises (ignore extra exports).
@@ -463,7 +523,8 @@ async function loadPluginModule(contribution: PluginUiContribution): Promise<voi
         }
       }
 
-      for (const exportName of declaredExports) {
+      const exportNames = collectRegisterableExportNames(mod, declaredExports);
+      for (const exportName of exportNames) {
         const exported = mod[exportName];
         if (exported === undefined) {
           console.warn(
@@ -559,10 +620,11 @@ function usePluginModuleLoader(contributions: PluginUiContribution[] | undefined
   useEffect(() => {
     if (!contributions || contributions.length === 0) return;
 
-    // Filter to contributions that haven't been loaded yet.
+    // Also await imports started by another consumer so this observer gets a
+    // completion render even when there is no export registration (e.g. errors).
     const unloaded = contributions.filter((c) => {
       const state = pluginLoadStates.get(buildPluginModuleKey(c));
-      return state !== "loaded" && state !== "loading";
+      return state !== "loaded";
     });
 
     if (unloaded.length === 0) return;
@@ -592,23 +654,37 @@ function usePluginModuleLoader(contributions: PluginUiContribution[] | undefined
  */
 export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   const queryEnabled = filters.enabled ?? true;
-  const { data, isLoading: isQueryLoading, error } = useQuery({
+  const query = useQuery({
     queryKey: queryKeys.plugins.uiContributions,
     queryFn: () => pluginsApi.listUiContributions(),
     enabled: queryEnabled,
   });
-
-  // Kick off dynamic imports for any new plugin contributions.
-  usePluginModuleLoader(data);
+  const { data, isLoading: isQueryLoading, error, refetch } = query;
+  // One failed fetch backs every outlet on the page, so an outage must not
+  // fan out into red boxes: only a real (non-transient) failure is reported.
+  const viewKind = queryViewKind(query);
+  const retry = useCallback(() => {
+    void refetch();
+  }, [refetch]);
 
   const slotTypesKey = useMemo(() => [...filters.slotTypes].sort().join("|"), [filters.slotTypes]);
 
   const slots = useMemo(() => {
+    if (!queryEnabled) return [];
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
-    for (const contribution of data ?? []) {
+    for (const contribution of Array.isArray(data) ? data : []) {
+      if (
+        filters.pluginRef
+        && contribution.pluginId !== filters.pluginRef
+        && contribution.pluginKey !== filters.pluginRef
+      ) {
+        continue;
+      }
       for (const slot of contribution.slots) {
         if (!allowedTypes.has(slot.type)) continue;
+        if (filters.taskSidePanel && !slot.taskSidePanel) continue;
+        if (filters.chatEmbed && !slot.chatEmbed) continue;
         if (requiresEntityType(slot.type)) {
           if (!filters.entityType) continue;
           if (!slot.entityTypes?.includes(filters.entityType)) continue;
@@ -631,22 +707,54 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.entityType, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, queryEnabled, slotTypesKey]);
 
-  // Consider loading until both query and module imports are done.
-  const modulesLoaded = data ? aggregateLoadState(data) === "loaded" : true;
-  const isLoading = queryEnabled && (isQueryLoading || !modulesLoaded);
+  // A replacement surface must not disappear while an unrelated plugin loads.
+  const contributions = useMemo(() => {
+    if (!queryEnabled) return undefined;
+    const pluginIds = new Set(slots.map(slot => slot.pluginId));
+    return Array.isArray(data) ? data.filter(contribution => pluginIds.has(contribution.pluginId)) : undefined;
+  }, [data, queryEnabled, slots]);
+  usePluginModuleLoader(contributions);
+  const modulesLoaded = contributions ? aggregateLoadState(contributions) === "loaded" : true;
+  // Plugin chrome never shows red for a transient failure, even one that
+  // outlasts the retry policy while the server is reachable: with nothing
+  // loaded the outlets stay collapsed, and the next mount or focus refetches.
+  const transientFailure = viewKind === "error" && isTransientError(error);
+  const reportedError = viewKind === "error" && !transientFailure ? error : null;
+  const hasDiscoveryFailure = queryEnabled && viewKind === "error";
+  const isDiscoveryLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure);
+  const isLoading = isDiscoveryLoading || (queryEnabled && !modulesLoaded);
+  const isSlotLoading = useCallback(
+    (pluginIdOrKey?: string | null) => {
+      if (isDiscoveryLoading) return true;
+      if (!pluginIdOrKey || !contributions) return false;
+      const matching = contributions.filter(
+        (contribution) =>
+          contribution.pluginId === pluginIdOrKey || contribution.pluginKey === pluginIdOrKey,
+      );
+      return matching.length > 0 && aggregateLoadState(matching) !== "loaded";
+    },
+    [contributions, isDiscoveryLoading],
+  );
 
   return {
     slots,
     isLoading,
-    errorMessage: error ? getErrorMessage(error) : null,
+    isDiscoveryLoading,
+    hasDiscoveryFailure,
+    isSlotLoading,
+    errorMessage: reportedError ? describeError(reportedError).body : null,
+    error: reportedError,
+    retry,
   };
 }
 
 type PluginSlotErrorBoundaryProps = {
   slot: ResolvedPluginSlot;
+  fallback?: ReactNode;
   className?: string;
+  onError?: (error: unknown) => void;
   children: ReactNode;
 };
 
@@ -669,10 +777,12 @@ class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, Pl
       error,
       info: info.componentStack,
     });
+    this.props.onError?.(error);
   }
 
   override render() {
     if (this.state.hasError) {
+      if (this.props.fallback !== undefined) return this.props.fallback;
       return (
         <div className={cn("rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs text-destructive", this.props.className)}>
           {this.props.slot.pluginDisplayName}: failed to render
@@ -683,61 +793,20 @@ class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, Pl
   }
 }
 
-function PluginWebComponentMount({
-  tagName,
-  slot,
-  context,
-  className,
-}: {
-  tagName: string;
-  slot: ResolvedPluginSlot;
-  context: PluginSlotContext;
-  className?: string;
-}) {
-  const ref = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!ref.current) return;
-    // Bridge manifest slot/context metadata onto the custom element instance.
-    const el = ref.current as HTMLElement & {
-      pluginSlot?: ResolvedPluginSlot;
-      pluginContext?: PluginSlotContext;
-    };
-    el.pluginSlot = slot;
-    el.pluginContext = context;
-  }, [context, slot]);
-
-  return createElement(tagName, { ref, className });
-}
-
 type PluginSlotMountProps = {
   slot: ResolvedPluginSlot;
   context: PluginSlotContext;
   className?: string;
   missingBehavior?: "hidden" | "placeholder";
+  /** Host-specific props; slot/context cannot be overridden. */
+  componentProps?: Record<string, unknown>;
+  /** Preserve required host navigation if an optional component is unavailable. */
+  fallback?: ReactNode;
+  /** Restrict mounting to React components (e.g., slots whose props include React render helpers). */
+  reactOnly?: boolean;
+  /** Optional callback invoked when the slot's error boundary catches a render crash. */
+  onError?: (error: unknown) => void;
 };
-
-/**
- * Maps the slot's `PluginSlotContext` to a `PluginHostContext` for the bridge.
- *
- * The bridge hooks need the full host context shape; the slot context carries
- * the subset available from the rendering location.
- */
-function slotContextToHostContext(
-  pluginSlotContext: PluginSlotContext,
-  userId: string | null,
-): PluginHostContext {
-  return {
-    companyId: pluginSlotContext.companyId ?? null,
-    companyPrefix: pluginSlotContext.companyPrefix ?? null,
-    projectId: pluginSlotContext.projectId ?? (pluginSlotContext.entityType === "project" ? pluginSlotContext.entityId ?? null : null),
-    entityId: pluginSlotContext.entityId ?? null,
-    entityType: pluginSlotContext.entityType ?? null,
-    parentEntityId: pluginSlotContext.parentEntityId ?? null,
-    userId,
-    renderEnvironment: null,
-  };
-}
 
 /**
  * Wrapper component that sets the active bridge context around plugin renders.
@@ -774,7 +843,12 @@ export function PluginSlotMount({
   context,
   className,
   missingBehavior = "hidden",
+  componentProps,
+  fallback,
+  reactOnly = false,
+  onError,
 }: PluginSlotMountProps) {
+  usePluginRegistrySubscription();
   const [, forceRerender] = useState(0);
   const component = resolveRegisteredComponent(slot);
 
@@ -796,6 +870,7 @@ export function PluginSlotMount({
   }, [component, slot.pluginId]);
 
   if (!component) {
+    if (fallback !== undefined) return fallback;
     if (missingBehavior === "hidden") return null;
     return (
       <div className={cn("rounded-md border border-dashed border-border px-2 py-1 text-xs text-muted-foreground", className)}>
@@ -805,9 +880,9 @@ export function PluginSlotMount({
   }
 
   if (component.kind === "react") {
-    const node = createElement(component.component, { slot, context });
+    const node = createElement(component.component, { ...componentProps, slot, context });
     return (
-      <PluginSlotErrorBoundary slot={slot} className={className}>
+      <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback} onError={onError}>
         <PluginBridgeScope pluginId={slot.pluginId} context={context}>
           {className ? <div className={className}>{node}</div> : node}
         </PluginBridgeScope>
@@ -815,12 +890,23 @@ export function PluginSlotMount({
     );
   }
 
+  if (reactOnly) {
+    return fallback !== undefined ? fallback : null;
+  }
+
   return (
-    <PluginSlotErrorBoundary slot={slot} className={className}>
+    <PluginSlotErrorBoundary
+      key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+      slot={slot}
+      className={className}
+      fallback={fallback}
+      onError={onError}
+    >
       <PluginWebComponentMount
         tagName={component.tagName}
         slot={slot}
         context={context}
+        componentProps={componentProps}
         className={className}
       />
     </PluginSlotErrorBoundary>
@@ -833,32 +919,28 @@ type PluginSlotOutletProps = {
   entityType?: PluginUiSlotEntityType | null;
   className?: string;
   itemClassName?: string;
-  errorClassName?: string;
   missingBehavior?: "hidden" | "placeholder";
 };
 
+/**
+ * Renders the plugin slots for a host location. An outlet never shows a
+ * fetch error: while the contributions cannot be loaded it renders the last
+ * loaded slots, or nothing if none have loaded yet. Failures are reported on
+ * the plugin settings pages, where someone can act on them.
+ */
 export function PluginSlotOutlet({
   slotTypes,
   context,
   entityType,
   className,
   itemClassName,
-  errorClassName,
   missingBehavior = "hidden",
 }: PluginSlotOutletProps) {
-  const { slots, errorMessage } = usePluginSlots({
+  const { slots } = usePluginSlots({
     slotTypes,
     entityType,
     companyId: context.companyId,
   });
-
-  if (errorMessage) {
-    return (
-      <div className={cn("rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs text-destructive", errorClassName)}>
-        Plugin extensions unavailable: {errorMessage}
-      </div>
-    );
-  }
 
   if (slots.length === 0) return null;
 
@@ -900,4 +982,6 @@ export function _resetPluginModuleLoader(): void {
 }
 
 export const _applyJsxRuntimeKeyForTests = applyJsxRuntimeKey;
+export const _createReactShimSourceForTests = createReactShimSource;
 export const _rewriteBareSpecifiersForTests = rewriteBareSpecifiers;
+export const _collectRegisterableExportNamesForTests = collectRegisterableExportNames;

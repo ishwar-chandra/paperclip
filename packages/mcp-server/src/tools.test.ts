@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PaperclipApiClient } from "./client.js";
+import { readConfigFromEnv } from "./config.js";
+import { createPaperclipMcpServer, resolveEnableInteractiveDecisionViews } from "./index.js";
 import { createToolDefinitions } from "./tools.js";
 
 function makeClient() {
@@ -50,6 +52,23 @@ describe("paperclip MCP tools", () => {
     expect((init.headers as Record<string, string>)["X-Paperclip-Run-Id"]).toBe(
       "33333333-3333-3333-3333-333333333333",
     );
+  });
+
+  it("lists the company skill library with the default company id", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      mockJsonResponse([{ key: "paperclipai/bundled/product/wireframe", name: "wireframe" }]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const tool = getTool("paperclipListSkills");
+    const response = await tool.execute({});
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(String(url)).toBe(
+      "http://localhost:3100/api/companies/11111111-1111-1111-1111-111111111111/skills",
+    );
+    expect(response.content[0]?.text).toContain("wireframe");
   });
 
   it("uses default company id for company-scoped list tools", async () => {
@@ -110,6 +129,8 @@ describe("paperclip MCP tools", () => {
       priority: "medium",
       assigneeAgentId: "22222222-2222-2222-2222-222222222222",
       requestDepth: 0,
+      allowDuplicate: false,
+      visibility: "open",
     });
   });
 
@@ -292,6 +313,62 @@ describe("paperclip MCP tools", () => {
     });
   });
 
+  it("creates request_checkbox_confirmation interactions with checkbox payloads", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      mockJsonResponse({ id: "interaction-1", kind: "request_checkbox_confirmation" }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const tool = getTool("paperclipRequestCheckboxConfirmation");
+    await tool.execute({
+      issueId: "PAP-1135",
+      idempotencyKey: "confirmation:PAP-1135:files",
+      title: "Choose files",
+      payload: {
+        version: 1,
+        prompt: "Which files should be included?",
+        detailsMarkdown: "Pick the files to attach.",
+        options: [
+          { id: "file-a", label: "File A", description: "Primary draft" },
+          { id: "file-b", label: "File B" },
+        ],
+        defaultSelectedOptionIds: ["file-a"],
+        minSelected: 1,
+        maxSelected: 2,
+        acceptLabel: "Use selected files",
+        rejectLabel: "Do not attach files",
+        rejectRequiresReason: true,
+        allowDeclineReason: false,
+      },
+    });
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(String(url)).toBe("http://localhost:3100/api/issues/PAP-1135/interactions");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({
+      kind: "request_checkbox_confirmation",
+      continuationPolicy: "wake_assignee",
+      idempotencyKey: "confirmation:PAP-1135:files",
+      title: "Choose files",
+      payload: {
+        version: 1,
+        prompt: "Which files should be included?",
+        detailsMarkdown: "Pick the files to attach.",
+        options: [
+          { id: "file-a", label: "File A", description: "Primary draft" },
+          { id: "file-b", label: "File B" },
+        ],
+        defaultSelectedOptionIds: ["file-a"],
+        minSelected: 1,
+        maxSelected: 2,
+        acceptLabel: "Use selected files",
+        rejectLabel: "Do not attach files",
+        rejectRequiresReason: true,
+        allowDeclineReason: false,
+      },
+    });
+  });
+
   it("creates approvals with the expected company-scoped payload", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       mockJsonResponse({ id: "approval-1" }),
@@ -340,5 +417,41 @@ describe("paperclip MCP tools", () => {
     });
 
     expect(response.content[0]?.text).toContain("must not contain '..'");
+  });
+
+  it("always exposes paperclipRequestDecisionView", async () => {
+    const defaultTools = createToolDefinitions(makeClient());
+    expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(true);
+
+    const config = readConfigFromEnv({
+      PAPERCLIP_API_URL: "http://localhost:3100/api",
+      PAPERCLIP_API_KEY: "token-123",
+    });
+    const enabledTools = createPaperclipMcpServer(config).tools;
+    const decisionTool = enabledTools.find((tool) => tool.name === "paperclipRequestDecisionView");
+    expect(decisionTool).toBeDefined();
+    expect(decisionTool!.description.length).toBeLessThanOrEqual(450);
+
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ id: "dv-1", kind: "request_decision_view" }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    await decisionTool!.execute({
+      issueId: "PAP-123",
+      title: "Review copy",
+      resolverPolicy: "human_only",
+      payload: {
+        version: 1,
+        prompt: "Review Wave 1 copy",
+        html: "<div>Hello</div>",
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(String(url)).toBe("http://localhost:3100/api/issues/PAP-123/interactions");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      kind: "request_decision_view",
+      title: "Review copy",
+      resolverPolicy: "human_only",
+    });
   });
 });

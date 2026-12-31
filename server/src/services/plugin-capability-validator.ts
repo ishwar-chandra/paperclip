@@ -47,6 +47,8 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "companies.get": ["companies.read"],
   "projects.list": ["projects.read"],
   "projects.get": ["projects.read"],
+  "projects.resolveGitCredential": ["projects.git-credentials"],
+  "projects.getInstanceSecrets": ["projects.instance-secrets"],
   "projects.managed.get": ["projects.managed"],
   "projects.managed.reconcile": ["projects.managed"],
   "projects.managed.reset": ["projects.managed"],
@@ -55,11 +57,18 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "routines.managed.reset": ["routines.managed"],
   "project.workspaces.list": ["project.workspaces.read"],
   "project.workspaces.get": ["project.workspaces.read"],
+  "execution.workspaces.get": ["execution.workspaces.read"],
   "issues.list": ["issues.read"],
   "issues.get": ["issues.read"],
   "issues.relations.get": ["issue.relations.read"],
   "issue.comments.list": ["issue.comments.read"],
   "issue.comments.get": ["issue.comments.read"],
+  "issue.interactions.list": ["issue.interactions.read"],
+  "issue.interactions.read": ["issue.interactions.read"],
+  "issue.attachments.list": ["issue.attachments.read"],
+  "issue.attachments.get": ["issue.attachments.read"],
+  "approvals.list": ["approvals.read"],
+  "approvals.get": ["approvals.read"],
   "agents.list": ["agents.read"],
   "agents.get": ["agents.read"],
   "agents.managed.get": ["agents.managed"],
@@ -92,12 +101,21 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "issues.requestWakeup": ["issues.wakeup"],
   "issues.requestWakeups": ["issues.wakeup"],
   "issue.comments.create": ["issue.comments.create"],
+  "issue.comments.create_human_attributed": ["issue.comments.create_human_attributed"],
   "issue.interactions.create": ["issue.interactions.create"],
+  "issue.interactions.respond": ["issue.interactions.respond"],
+  "approvals.respond": ["approvals.respond"],
+  "approvals.decide": ["approvals.respond"],
   "activity.log": ["activity.log.write"],
+  "environmentTasks.reportStartupStage": ["environment.drivers.register"],
   "metrics.write": ["metrics.write"],
   "telemetry.track": ["telemetry.track"],
   "db.migrate": ["database.namespace.migrate"],
   "db.execute": ["database.namespace.write"],
+  "external.objects.detect": ["external.objects.detect"],
+  "external.objects.read": ["external.objects.read"],
+  "external.objects.write": ["external.objects.write"],
+  "external.objects.refresh": ["external.objects.refresh"],
 
   // Plugin state operations
   "plugin.state.get": ["plugin.state.read"],
@@ -113,12 +131,15 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "webhooks.receive": ["webhooks.receive"],
   "http.request": ["http.outbound"],
   "secrets.resolve": ["secrets.read-ref"],
+  "storageBackends.get": ["storage.backends.provide"],
+  "storageBackends.prepareSnapshotTarget": ["storage.backends.provide"],
 
   // Agent tools
   "agent.tools.register": ["agent.tools.register"],
   "agent.tools.execute": ["agent.tools.register"],
 
   // Environment runtime drivers
+  "workspace.operation": ["workspaces.manage"],
   "environment.validateConfig": ["environment.drivers.register"],
   "environment.probe": ["environment.drivers.register"],
   "environment.acquireLease": ["environment.drivers.register"],
@@ -127,6 +148,11 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "environment.destroyLease": ["environment.drivers.register"],
   "environment.realizeWorkspace": ["environment.drivers.register"],
   "environment.execute": ["environment.drivers.register"],
+  "environment.startInteractiveSetup": ["environment.drivers.register"],
+  "environment.getInteractiveSetup": ["environment.drivers.register"],
+  "environment.captureTemplate": ["environment.drivers.register"],
+  "environment.cancelInteractiveSetup": ["environment.drivers.register"],
+  "environment.deleteTemplate": ["environment.drivers.register"],
 };
 
 /**
@@ -143,12 +169,24 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   taskDetailView: "ui.detailTab.register",
   dashboardWidget: "ui.dashboardWidget.register",
   globalToolbarButton: "ui.action.register",
+  appShellOverlay: "ui.action.register",
+  organizationSwitcher: "ui.sidebar.register",
+  companyMembersHeaderAction: "ui.action.register",
+  sidebarFooterAction: "ui.action.register",
+  sidebarAccountMenuAction: "ui.action.register",
+  sidebarAccountMenuHeaderMeta: "ui.action.register",
+  chatSetupMethod: "ui.action.register",
+  onboardingStepBanner: "ui.action.register",
+  trialBlockedBanner: "ui.action.register",
+  trialGateOverlay: "ui.action.register",
   toolbarButton: "ui.action.register",
   contextMenuItem: "ui.action.register",
   commentAnnotation: "ui.commentAnnotation.register",
   commentContextMenuItem: "ui.action.register",
   settingsPage: "instance.settings.register",
+  companySettingsPage: "instance.settings.register",
   routeSidebar: "ui.sidebar.register",
+  resourceAccessAudience: "ui.action.register",
 };
 
 /**
@@ -179,13 +217,19 @@ const LAUNCHER_PLACEMENT_CAPABILITIES: Record<
  */
 const FEATURE_CAPABILITIES: Record<string, PluginCapability> = {
   tools: "agent.tools.register",
+  apps: "connectors.provide",
   jobs: "jobs.schedule",
   webhooks: "webhooks.receive",
+  webhookBroker: "webhooks.broker.provide",
   database: "database.namespace.migrate",
   environmentDrivers: "environment.drivers.register",
+  workspaceProvider: "workspaces.manage",
+  aiConnectionRouter: "ai.connections.route",
+  aiProvider: "ai.providers.provide",
   agents: "agents.managed",
   projects: "projects.managed",
   routines: "routines.managed",
+  objectReferences: "external.objects.detect",
 };
 
 // ---------------------------------------------------------------------------
@@ -445,6 +489,14 @@ export function pluginCapabilityValidator(): PluginCapabilityValidator {
         const featureValue = manifest[feature as keyof PaperclipPluginManifestV1];
         if (Array.isArray(featureValue) && featureValue.length > 0) {
           if (!declared.has(requiredCap)) {
+            allMissing.push(requiredCap);
+          }
+        }
+      }
+
+      if ((manifest.objectReferences?.length ?? 0) > 0) {
+        for (const requiredCap of ["external.objects.detect", "external.objects.read"] as const) {
+          if (!declared.has(requiredCap) && !allMissing.includes(requiredCap)) {
             allMissing.push(requiredCap);
           }
         }

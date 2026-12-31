@@ -1,4 +1,13 @@
-import type { Issue, IssueComment } from "@paperclipai/shared";
+import type { Issue, IssueComment, MinichatPageContextPayload } from "@paperclipai/shared";
+
+/**
+ * First-page size for the issue-detail comment feed. Single source of truth so
+ * the render path (IssueDetail's `useInfiniteQuery`) and the navigation prefetch
+ * (`prefetchIssueComments`) request identically-shaped pages — a mismatch would
+ * leave the prefetched cache entry unable to satisfy the mounted query without a
+ * refetch, defeating warm-navigation instant paint.
+ */
+export const ISSUE_COMMENT_PAGE_SIZE = 50;
 
 export interface IssueCommentReassignment {
   assigneeAgentId: string | null;
@@ -49,6 +58,8 @@ export function createOptimisticIssueComment(params: {
   authorUserId: string | null;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
+  replyToCommentId?: string | null;
+  pageContext?: MinichatPageContextPayload | null;
 }): OptimisticIssueComment {
   const now = new Date();
   const clientId = createOptimisticCommentId();
@@ -61,8 +72,11 @@ export function createOptimisticIssueComment(params: {
     authorAgentId: null,
     authorUserId: params.authorUserId,
     body: params.body,
+    replyToCommentId: params.replyToCommentId ?? null,
     presentation: null,
-    metadata: null,
+    metadata: params.pageContext
+      ? { version: 1, pageContext: params.pageContext, sections: [] }
+      : null,
     clientStatus: params.clientStatus ?? "pending",
     queueTargetRunId: params.queueTargetRunId ?? null,
     createdAt: now,
@@ -123,12 +137,33 @@ export function mergeIssueComments(
   comments: IssueComment[] | undefined,
   optimisticComments: OptimisticIssueComment[],
 ): IssueTimelineComment[] {
-  const merged = [...(comments ?? [])];
+  const persistedComments = comments ?? [];
+  const merged = [...persistedComments];
   const existingIds = new Set(merged.map((comment) => comment.id));
+  const reconciledPersistedIds = new Set<string>();
   for (const comment of optimisticComments) {
-    if (!existingIds.has(comment.id)) {
-      merged.push(comment);
+    if (existingIds.has(comment.id)) continue;
+
+    // The mutation response and comments feed can publish the canonical
+    // comment in different React Query notifications. Keep the optimistic row
+    // mounted through that handoff without briefly rendering both versions.
+    // Consume matches one-for-one so repeated identical messages remain valid.
+    const matchingPersistedComment = persistedComments.find((persisted) =>
+      !reconciledPersistedIds.has(persisted.id) &&
+      persisted.issueId === comment.issueId &&
+      persisted.authorType === comment.authorType &&
+      persisted.authorUserId === comment.authorUserId &&
+      persisted.body === comment.body &&
+      Math.abs(toTimestamp(persisted.createdAt) - toTimestamp(comment.createdAt)) <= 60_000
+    );
+    if (matchingPersistedComment) {
+      reconciledPersistedIds.add(matchingPersistedComment.id);
+      const acknowledged = { ...matchingPersistedComment, clientId: comment.clientId };
+      merged[merged.findIndex((entry) => entry.id === matchingPersistedComment.id)] = acknowledged;
+      continue;
     }
+
+    merged.push(comment);
   }
   return sortIssueComments(merged);
 }
@@ -243,8 +278,9 @@ export function applyOptimisticIssueCommentUpdate(
   if (!issue) return issue;
   const nextIssue: Issue = { ...issue };
 
-  if (params.reopen === true && (issue.status === "done" || issue.status === "cancelled" || issue.status === "blocked")) {
+  if (params.reopen === true && !issue.executionBlocker && (issue.status === "done" || issue.status === "cancelled" || issue.status === "blocked")) {
     nextIssue.status = "todo";
+    nextIssue.displayStatus = "todo";
   }
 
   if (params.reassignment) {
@@ -261,11 +297,13 @@ export function applyOptimisticIssueFieldUpdate(
 ) {
   if (!issue) return issue;
 
+  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(data, key);
   const nextIssue: Issue = {
     ...issue,
-    updatedAt: new Date(),
+    // Recents uses this timestamp as a server revision. A local status change
+    // must not outrank its own rollback or the next confirmed status.
+    updatedAt: hasOwn("status") ? issue.updatedAt : new Date(),
   };
-  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(data, key);
   const assign = <K extends keyof Issue>(key: K) => {
     if (hasOwn(key)) {
       nextIssue[key] = data[key] as Issue[K];
@@ -273,6 +311,7 @@ export function applyOptimisticIssueFieldUpdate(
   };
 
   assign("status");
+  if (hasOwn("status")) nextIssue.displayStatus = nextIssue.status;
   assign("priority");
   assign("assigneeAgentId");
   assign("assigneeUserId");

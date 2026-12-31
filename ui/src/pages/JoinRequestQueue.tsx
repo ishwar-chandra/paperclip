@@ -1,17 +1,20 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { UserPlus2 } from "lucide-react";
 import { accessApi } from "@/api/access";
-import { ApiError } from "@/api/client";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
 
 export function JoinRequestQueue() {
-  const { selectedCompany, selectedCompanyId } = useCompany();
+  const { selectedCompany, selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
@@ -20,7 +23,7 @@ export function JoinRequestQueue() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: selectedCompany?.name ?? "Company", href: "/dashboard" },
+      { label: selectedCompany?.name ?? "Organization", href: "/dashboard" },
       { label: "Inbox", href: "/inbox" },
       { label: "Join Requests" },
     ]);
@@ -36,6 +39,10 @@ export function JoinRequestQueue() {
       ),
     enabled: !!selectedCompanyId,
   });
+  const requestsView = useQueryView(requestsQuery);
+  usePageContentReady(
+    selectedCompanyId ? isQueryViewSettled(requestsView.kind) : !companiesLoading,
+  );
 
   const approveMutation = useMutation({
     mutationFn: (requestId: string) => accessApi.approveJoinRequest(selectedCompanyId!, requestId),
@@ -56,21 +63,30 @@ export function JoinRequestQueue() {
   });
 
   if (!selectedCompanyId) {
-    return <div className="text-sm text-muted-foreground">Select a company to review join requests.</div>;
+    return <div className="text-sm text-muted-foreground">Select an organization to review join requests.</div>;
   }
 
-  if (requestsQuery.isLoading) {
+  if (requestsQuery.isLoading || requestsView.kind === "reconnecting") {
     return <div className="text-sm text-muted-foreground">Loading join requests…</div>;
   }
 
-  if (requestsQuery.error) {
-    const message =
-      requestsQuery.error instanceof ApiError && requestsQuery.error.status === 403
-        ? "You do not have permission to review join requests for this company."
-        : requestsQuery.error instanceof Error
-          ? requestsQuery.error.message
-          : "Failed to load join requests.";
-    return <div className="text-sm text-destructive">{message}</div>;
+  if (requestsView.kind === "error") {
+    if (requestsView.errorKind === "forbidden") {
+      return (
+        <div className="text-sm text-destructive">
+          You do not have permission to review join requests for this organization.
+        </div>
+      );
+    }
+    return (
+      <QueryErrorState
+        size="page"
+        error={requestsView.error}
+        action="load join requests"
+        onRetry={requestsView.retry}
+        retrying={requestsView.isFetching}
+      />
+    );
   }
 
   return (
@@ -85,11 +101,11 @@ export function JoinRequestQueue() {
         </p>
       </div>
 
-      <div className="flex flex-wrap gap-3 rounded-xl border border-border bg-card p-4">
+      <Card className="flex-row flex-wrap gap-3 p-4">
         <label className="space-y-2 text-sm">
           <span className="font-medium">Status</span>
           <select
-            className="rounded-md border border-border bg-background px-3 py-2"
+            className={uiStyle("rounded-md border border-border bg-background px-3 py-2", "rounded-md border field-outline bg-background px-3 py-2")}
             value={status}
             onChange={(event) =>
               setStatus(event.target.value as "pending_approval" | "approved" | "rejected")
@@ -103,7 +119,7 @@ export function JoinRequestQueue() {
         <label className="space-y-2 text-sm">
           <span className="font-medium">Request type</span>
           <select
-            className="rounded-md border border-border bg-background px-3 py-2"
+            className={uiStyle("rounded-md border border-border bg-background px-3 py-2", "rounded-md border field-outline bg-background px-3 py-2")}
             value={requestType}
             onChange={(event) =>
               setRequestType(event.target.value as "all" | "human" | "agent")
@@ -114,7 +130,7 @@ export function JoinRequestQueue() {
             <option value="agent">Agent</option>
           </select>
         </label>
-      </div>
+      </Card>
 
       <div className="space-y-4">
         {(requestsQuery.data ?? []).length === 0 ? (
@@ -123,7 +139,7 @@ export function JoinRequestQueue() {
           </div>
         ) : (
           requestsQuery.data!.map((request) => (
-            <div key={request.id} className="rounded-xl border border-border bg-card p-4">
+            <Card key={request.id} className="block p-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -185,7 +201,7 @@ export function JoinRequestQueue() {
                   {request.requestType === "agent" && request.capabilities ? <div>{request.capabilities}</div> : null}
                 </div>
               </div>
-            </div>
+            </Card>
           ))
         )}
       </div>

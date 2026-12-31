@@ -1,6 +1,14 @@
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
-import { documents, issueComments, issueDocuments, issueReferenceMentions, issues } from "@paperclipai/db";
+import {
+  documentAnnotationComments,
+  documents,
+  issueComments,
+  issueDocuments,
+  issueReferenceMentions,
+  issues,
+} from "@paperclipai/db";
 import type {
   IssueReferenceSource,
   IssueReferenceSourceKind,
@@ -107,6 +115,16 @@ function diffIssueSummaries(
 }
 
 export function issueReferenceService(db: Db) {
+  const plainNewComments = new Set<string>();
+
+  function noteNewPlainComment(commentId: string) {
+    if (plainNewComments.size >= 256) {
+      const oldest = plainNewComments.values().next().value;
+      if (oldest !== undefined) plainNewComments.delete(oldest);
+    }
+    plainNewComments.add(commentId);
+  }
+
   async function replaceSourceMentions(
     input: {
       companyId: string;
@@ -167,8 +185,8 @@ export function issueReferenceService(db: Db) {
     }
   }
 
-  async function issueById(issueId: string, dbOrTx: any = db) {
-    return dbOrTx
+  async function issueById(issueId: string, dbOrTx: any = db, lock = false) {
+    const query = dbOrTx
       .select({
         id: issues.id,
         companyId: issues.companyId,
@@ -176,13 +194,14 @@ export function issueReferenceService(db: Db) {
         description: issues.description,
       })
       .from(issues)
-      .where(eq(issues.id, issueId))
+      .where(eq(issues.id, issueId));
+    return (lock ? query.for("no key update") : query)
       .then((rows: Array<{ id: string; companyId: string; title: string; description: string | null }>) => rows[0] ?? null);
   }
 
   async function syncIssue(issueId: string, dbOrTx: any = db) {
     const runSync = async (tx: any) => {
-      const issue = await issueById(issueId, tx);
+      const issue = await issueById(issueId, tx, true);
       if (!issue) throw notFound("Issue not found");
 
       await replaceSourceMentions({
@@ -208,17 +227,42 @@ export function issueReferenceService(db: Db) {
   }
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
+    if (plainNewComments.delete(commentId)) return;
     const comment = await dbOrTx
       .select({
         id: issueComments.id,
         companyId: issueComments.companyId,
         issueId: issueComments.issueId,
         body: issueComments.body,
+        deletedAt: issueComments.deletedAt,
       })
       .from(issueComments)
       .where(eq(issueComments.id, commentId))
-      .then((rows: Array<{ id: string; companyId: string; issueId: string; body: string }>) => rows[0] ?? null);
+      .then((rows: Array<{ id: string; companyId: string; issueId: string; body: string; deletedAt: Date | null }>) => rows[0] ?? null);
     if (!comment) throw notFound("Issue comment not found");
+
+    await replaceSourceMentions({
+      companyId: comment.companyId,
+      sourceIssueId: comment.issueId,
+      sourceKind: "comment",
+      sourceRecordId: comment.id,
+      documentKey: null,
+      text: comment.deletedAt ? null : comment.body,
+    }, dbOrTx);
+  }
+
+  async function syncAnnotationComment(commentId: string, dbOrTx: any = db) {
+    const comment = await dbOrTx
+      .select({
+        id: documentAnnotationComments.id,
+        companyId: documentAnnotationComments.companyId,
+        issueId: documentAnnotationComments.issueId,
+        body: documentAnnotationComments.body,
+      })
+      .from(documentAnnotationComments)
+      .where(eq(documentAnnotationComments.id, commentId))
+      .then((rows: Array<{ id: string; companyId: string; issueId: string; body: string }>) => rows[0] ?? null);
+    if (!comment) throw notFound("Document annotation comment not found");
 
     await replaceSourceMentions({
       companyId: comment.companyId,
@@ -267,6 +311,20 @@ export function issueReferenceService(db: Db) {
       .where(and(eq(issueReferenceMentions.sourceKind, "document"), eq(issueReferenceMentions.sourceRecordId, documentId)));
   }
 
+  async function deleteCommentSource(commentId: string, dbOrTx: any = db) {
+    await dbOrTx
+      .delete(issueReferenceMentions)
+      .where(and(eq(issueReferenceMentions.sourceKind, "comment"), eq(issueReferenceMentions.sourceRecordId, commentId)));
+  }
+
+  async function deleteCommentSources(commentIds: string[], dbOrTx: any = db) {
+    if (commentIds.length === 0) return;
+    for (const commentId of commentIds) plainNewComments.delete(commentId);
+    await dbOrTx
+      .delete(issueReferenceMentions)
+      .where(and(eq(issueReferenceMentions.sourceKind, "comment"), inUuidArray(issueReferenceMentions.sourceRecordId, commentIds)));
+  }
+
   async function syncAllForIssue(issueId: string, dbOrTx: any = db) {
     const issue = await issueById(issueId, dbOrTx);
     if (!issue) throw notFound("Issue not found");
@@ -305,8 +363,12 @@ export function issueReferenceService(db: Db) {
     }
   }
 
-  async function listIssueReferenceSummary(issueId: string, dbOrTx: any = db): Promise<IssueRelatedWorkSummary> {
-      const issue = await issueById(issueId, dbOrTx);
+  async function listIssueReferenceSummary(
+    issueId: string,
+    dbOrTx: any = db,
+    known?: { companyId: string },
+  ): Promise<IssueRelatedWorkSummary> {
+      const issue = known ? { id: issueId, companyId: known.companyId } : await issueById(issueId, dbOrTx);
       if (!issue) throw notFound("Issue not found");
 
       const [outboundRows, inboundRows] = await Promise.all([
@@ -394,10 +456,14 @@ export function issueReferenceService(db: Db) {
   }
 
   return {
+    noteNewPlainComment,
     syncIssue,
     syncComment,
+    syncAnnotationComment,
     syncDocument,
     deleteDocumentSource,
+    deleteCommentSource,
+    deleteCommentSources,
     syncAllForIssue,
     syncAllForCompany,
     listIssueReferenceSummary,

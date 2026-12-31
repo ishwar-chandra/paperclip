@@ -1,26 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { lazy, Suspense, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Check,
-  ChevronsUpDown,
-  GripVertical,
   LogOut,
   Plus,
-  Settings,
+  RefreshCw,
   UserPlus,
 } from "lucide-react";
-import {
-  DndContext,
-  MouseSensor,
-  TouchSensor,
-  closestCenter,
-  type DragEndEvent,
-  useSensor,
-  useSensors,
-} from "@dnd-kit/core";
-import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
-import type { Company } from "@paperclipai/shared";
+import { hidesCompanyPage, type Company } from "@paperclipai/shared";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { authApi } from "@/api/auth";
 import { Button } from "@/components/ui/button";
@@ -29,62 +17,67 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCompanyOrder } from "@/hooks/useCompanyOrder";
+import { useSignOut } from "@/hooks/useSignOut";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useSidebar } from "../context/SidebarContext";
 import { CompanyPatternIcon } from "./CompanyPatternIcon";
+import { TruncatedText } from "./TruncatedText";
+import { FlyoutHeader, FlyoutOptions } from "./ui/flyout";
+
+import { PluginOrganizationSwitcher } from "./PluginOrganizationSwitcher";
+import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 
 interface SidebarCompanyMenuProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
 
-function WorkspaceIcon({ company }: { company: Company }) {
+const TRIGGER_WORKSPACE_ICON_CLASS = `size-5 shrink-0 ${uiStyle("rounded-md", "rounded-sm")} text-(length:--text-micro)`;
+const POPOVER_WORKSPACE_ICON_CLASS =
+  "size-(--organization-popover-avatar-size) shrink-0 rounded-lg text-(length:--text-micro)";
+const ORGANIZATION_ROW_CLASS =
+  "h-(--organization-popover-company-row-height) min-w-0 gap-(--organization-popover-row-gap) rounded-lg px-2.5 py-0 text-(length:--text-compact) focus:bg-accent/50 focus:text-foreground";
+const ORGANIZATION_ACTION_CLASS =
+  "h-(--organization-popover-action-row-height) gap-(--organization-popover-row-gap) rounded-lg px-2.5 py-0 text-(length:--text-compact) font-medium leading-(--organization-popover-action-line-height) text-foreground focus:bg-accent/50 focus:text-foreground";
+
+function WorkspaceIcon({ company, inPopover = false }: { company: Company; inPopover?: boolean }) {
   return (
     <CompanyPatternIcon
       companyName={company.name}
       logoUrl={company.logoUrl}
-      brandColor={company.brandColor}
-      className="size-5 shrink-0 rounded-md text-[11px]"
+      logoFit={uiRefresh && !inPopover ? "contain" : "cover"}
+      className={inPopover ? POPOVER_WORKSPACE_ICON_CLASS : TRIGGER_WORKSPACE_ICON_CLASS}
     />
   );
 }
 
-function SortableCompanyItem({
+const SortableCompanyMenuList = lazy(() =>
+  import("./SortableCompanyMenuList").then((module) => ({ default: module.SortableCompanyMenuList })),
+);
+
+function StaticCompanyItem({
   company,
-  isEditing,
+  isEditing = false,
   isSelected,
   onSelect,
 }: {
   company: Company;
-  isEditing: boolean;
+  isEditing?: boolean;
   isSelected: boolean;
   onSelect: (company: Company) => void;
 }) {
-  const {
-    attributes,
-    listeners,
-    setActivatorNodeRef,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: company.id, disabled: !isEditing });
-
   return (
     <DropdownMenuItem
-      ref={setNodeRef}
-      style={{
-        transform: CSS.Transform.toString(transform),
-        transition,
-        zIndex: isDragging ? 10 : undefined,
-      }}
+      data-selected={isSelected || undefined}
       onSelect={(event) => {
         if (isEditing) {
           event.preventDefault();
@@ -92,61 +85,48 @@ function SortableCompanyItem({
         }
         onSelect(company);
       }}
-      className={cn(
-        "min-w-0 gap-2 py-2",
-        isEditing && "cursor-grab",
-        isDragging && "opacity-80",
-        isSelected && "bg-accent text-accent-foreground",
-      )}
+      className={cn(ORGANIZATION_ROW_CLASS, isEditing && "cursor-grab")}
     >
-      <WorkspaceIcon company={company} />
-      <span className="min-w-0 flex-1 truncate">{company.name}</span>
-      {isEditing ? (
-        <button
-          type="button"
-          ref={setActivatorNodeRef}
-          aria-label={`Reorder ${company.name}`}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-ring"
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-          }}
-          {...attributes}
-          {...listeners}
-        >
-          <GripVertical className="size-4" aria-hidden="true" />
-        </button>
-      ) : (
-        <>
-          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+      <WorkspaceIcon company={company} inPopover />
+      <span className="min-w-0 flex-1">
+        <TruncatedText className="block truncate font-medium leading-(--organization-popover-name-line-height)">
+          {company.name}
+        </TruncatedText>
+        {isEditing ? null : (
+          <TruncatedText className="block truncate text-(length:--text-nano) leading-(--organization-popover-prefix-line-height) text-muted-foreground">
             {company.issuePrefix}
-          </span>
-          {isSelected ? <Check className="size-4 text-muted-foreground" /> : null}
-        </>
+          </TruncatedText>
+        )}
+      </span>
+      {isEditing ? null : (
+        <span className="flex size-5 shrink-0 items-center justify-center">
+          {isSelected ? <Check className="size-4 text-foreground" /> : null}
+        </span>
       )}
     </DropdownMenuItem>
   );
 }
 
-export function SidebarCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompanyMenuProps = {}) {
+export function SidebarCompanyMenu(props: SidebarCompanyMenuProps = {}) {
+  return (
+    <PluginOrganizationSwitcher {...props}>
+      <BuiltinCompanyMenu {...props} />
+    </PluginOrganizationSwitcher>
+  );
+}
+
+function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompanyMenuProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const [isEditingOrder, setIsEditingOrder] = useState(false);
-  const queryClient = useQueryClient();
-  const { companies, selectedCompany, setSelectedCompanyId } = useCompany();
+  const { companies, selectedCompany, setSelectedCompanyId, companyListUnavailable, retryCompanies } =
+    useCompany();
   const { openOnboarding } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
   const navigate = useNavigate();
+  const { path: homePath } = useCompanyHomePath();
   const open = controlledOpen ?? internalOpen;
   const setOpen = onOpenChange ?? setInternalOpen;
-  const sensors = useSensors(
-    useSensor(MouseSensor, {
-      activationConstraint: { distance: 8 },
-    }),
-    useSensor(TouchSensor, {
-      activationConstraint: { delay: 180, tolerance: 6 },
-    }),
-  );
   const sidebarCompanies = useMemo(
     () => companies.filter((company) => company.status !== "archived"),
     [companies],
@@ -154,7 +134,6 @@ export function SidebarCompanyMenu({ open: controlledOpen, onOpenChange }: Sideb
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    retry: false,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const { orderedCompanies, persistOrder } = useCompanyOrder({
@@ -162,14 +141,19 @@ export function SidebarCompanyMenu({ open: controlledOpen, onOpenChange }: Sideb
     userId: currentUserId,
   });
 
-  const signOutMutation = useMutation({
-    mutationFn: () => authApi.signOut(),
-    onSuccess: async () => {
-      setOpen(false);
-      if (isMobile) setSidebarOpen(false);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
-    },
-  });
+  // Keep invitation links hidden until the operator policy is known.
+  const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
+  const showInvitePeople =
+    hiddenSettingsLoaded &&
+    !hidesCompanyPage(hiddenSettings, "company.members") &&
+    !hidesCompanyPage(hiddenSettings, "company.invites");
+  const switcherNoun = "organization";
+  const currentName = selectedCompany?.name ?? null;
+  // Managed hosts forbid local company creation. Their extension owns that action.
+  const health = useDeploymentHealth();
+  const companyCreationManaged = (health?.features?.companyCreation?.mode ?? "local") !== "local";
+
+  const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 
   function handleOpenChange(nextOpen: boolean) {
     if (!nextOpen) setIsEditingOrder(false);
@@ -194,52 +178,55 @@ export function SidebarCompanyMenu({ open: controlledOpen, onOpenChange }: Sideb
     setOpen(false);
     if (isMobile) setSidebarOpen(false);
     if (shouldLeaveCurrentRoute) {
-      navigate(`/${company.issuePrefix}/dashboard`);
+      navigate(`/${company.issuePrefix}${homePath}`);
     }
   }
 
   function addCompany() {
+    if (companyCreationManaged) return;
     setOpen(false);
     if (isMobile) setSidebarOpen(false);
-    openOnboarding();
+    // Skip the front-door "how would you like to get started?" choice and land
+    // directly on "Name your organization" — this entry point is unambiguously
+    // "create a new company" (PAP-431).
+    openOnboarding({ initialStep: 1 });
   }
-
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-
-      const ids = orderedCompanies.map((company) => company.id);
-      const oldIndex = ids.indexOf(active.id as string);
-      const newIndex = ids.indexOf(over.id as string);
-      if (oldIndex === -1 || newIndex === -1) return;
-
-      persistOrder(arrayMove(ids, oldIndex, newIndex));
-    },
-    [orderedCompanies, persistOrder],
-  );
 
   return (
     <DropdownMenu open={open} onOpenChange={handleOpenChange}>
       <DropdownMenuTrigger asChild>
         <Button
           variant="ghost"
-          className="h-9 flex-1 justify-start gap-2 px-2 text-left"
-          aria-label={selectedCompany ? `Open ${selectedCompany.name} workspace switcher` : "Open workspace switcher"}
+          // Wrapper px-3 and trigger px-4 align the avatar with the nav icons.
+          // Keep the label shrinkable so long names leave room for adjacent controls.
+          className="h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left hover:bg-sidebar-accent hover:text-sidebar-accent-foreground dark:hover:bg-sidebar-accent dark:hover:text-sidebar-accent-foreground"
+          aria-label={
+            currentName
+              ? `Open ${currentName} ${switcherNoun} switcher`
+              : `Open ${switcherNoun} switcher`
+          }
         >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Customer data: the organization name stays masked in session replay. */}
+          <span className={cn("flex min-w-0 flex-1 items-center gap-2", ANALYTICS_MASK_CLASS)}>
             {selectedCompany ? <WorkspaceIcon company={selectedCompany} /> : null}
-            <span className="truncate text-sm font-bold text-foreground">
-              {selectedCompany?.name ?? "Select workspace"}
-            </span>
+            <TruncatedText
+              marquee
+              marqueeResetKey={open}
+              className={`min-w-0 flex-1 truncate ${uiStyle("text-sm font-bold", "text-base font-bold tracking-tight")} text-foreground`}
+            >
+              {currentName ?? `Select ${switcherNoun}`}
+            </TruncatedText>
           </span>
-          <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" sideOffset={8} className="w-64 p-1">
-        <div className="flex items-center justify-between gap-2 px-2 py-1.5">
-          <DropdownMenuLabel className="p-0 text-[11px] font-semibold uppercase text-muted-foreground">
-            Switch workspace
+      <DropdownMenuContent
+        align="start"
+        sideOffset={8}
+        className="ml-2 w-(--organization-popover-width) max-w-(--sz-calc-24) overflow-hidden rounded-xl border-border bg-popover p-0 shadow-(--shadow-profile-popover)"
+      >
+        <FlyoutHeader className="flex h-(--organization-popover-header-height) items-center justify-between gap-2 px-3.5">
+          <DropdownMenuLabel className="p-0 text-(length:--text-compact) font-semibold text-foreground">
+            Organizations
           </DropdownMenuLabel>
           <button
             type="button"
@@ -248,91 +235,115 @@ export function SidebarCompanyMenu({ open: controlledOpen, onOpenChange }: Sideb
               event.stopPropagation();
               setIsEditingOrder((current) => !current);
             }}
-            className="rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="rounded px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             {isEditingOrder ? "Done" : "Edit"}
           </button>
-        </div>
-        <div className="max-h-96 overflow-y-auto">
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragEnd={handleDragEnd}
-          >
-            <SortableContext
-              items={orderedCompanies.map((company) => company.id)}
-              strategy={verticalListSortingStrategy}
-            >
-              {orderedCompanies.map((company) => (
-                <SortableCompanyItem
+        </FlyoutHeader>
+        <FlyoutOptions className="flex max-h-96 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2 pt-1">
+          {isEditingOrder ? (
+            <Suspense
+              fallback={orderedCompanies.map((company) => (
+                <StaticCompanyItem
                   key={company.id}
                   company={company}
-                  isEditing={isEditingOrder}
+                  isEditing
                   isSelected={company.id === selectedCompany?.id}
                   onSelect={selectCompany}
                 />
               ))}
-            </SortableContext>
-          </DndContext>
+            >
+              <SortableCompanyMenuList
+                orderedCompanies={orderedCompanies}
+                selectedCompanyId={selectedCompany?.id}
+                rowClassName={ORGANIZATION_ROW_CLASS}
+                renderIcon={(company) => <WorkspaceIcon company={company} inPopover />}
+                onPersistOrder={persistOrder}
+              />
+            </Suspense>
+          ) : (
+            orderedCompanies.map((company) => (
+              <StaticCompanyItem
+                key={company.id}
+                company={company}
+                isSelected={company.id === selectedCompany?.id}
+                onSelect={selectCompany}
+              />
+            ))
+          )}
           {orderedCompanies.length === 0 ? (
-            <DropdownMenuItem disabled>No workspaces</DropdownMenuItem>
+            // "No companies" is a claim about the account. After a failed
+            // list request it is one we cannot make, and this menu is the
+            // only place the customer can act on it — say what happened and
+            // offer the way back.
+            companyListUnavailable ? (
+              <>
+                <DropdownMenuItem disabled>Couldn&apos;t load organizations</DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={(event) => {
+                    // Keep the menu open so the result of the retry is visible.
+                    event.preventDefault();
+                    void retryCompanies();
+                  }}
+                >
+                  <RefreshCw className="h-4 w-4 mr-2" />
+                  Try again
+                </DropdownMenuItem>
+              </>
+            ) : (
+              <DropdownMenuItem disabled>No organizations</DropdownMenuItem>
+            )
           ) : null}
-        </div>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          onClick={addCompany}
-          className="gap-2 py-2 text-muted-foreground"
-          disabled={isEditingOrder}
-        >
-          <Plus className="size-4" />
-          <span>Add company...</span>
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem asChild disabled={isEditingOrder}>
-          <Link
-            to="/company/settings/invites"
-            onClick={(event) => {
-              if (isEditingOrder) {
-                event.preventDefault();
-                return;
-              }
-              closeNavigationChrome();
-            }}
-          >
-            <UserPlus className="size-4" />
-            <span className="truncate">
-              {selectedCompany ? `Invite people to ${selectedCompany.name}` : "Invite people"}
-            </span>
-          </Link>
-        </DropdownMenuItem>
-        <DropdownMenuItem asChild disabled={isEditingOrder}>
-          <Link
-            to="/company/settings"
-            onClick={(event) => {
-              if (isEditingOrder) {
-                event.preventDefault();
-                return;
-              }
-              closeNavigationChrome();
-            }}
-          >
-            <Settings className="size-4" />
-            <span>Company settings</span>
-          </Link>
-        </DropdownMenuItem>
-        {session?.session ? (
-          <>
-            <DropdownMenuSeparator />
+        </FlyoutOptions>
+        <FlyoutOptions className="flex flex-col gap-0.5 border-t border-border px-2.5 pb-2.5 pt-2">
+          {!companyCreationManaged && (
             <DropdownMenuItem
-              variant="destructive"
+              onClick={addCompany}
+              className={ORGANIZATION_ACTION_CLASS}
+              disabled={isEditingOrder}
+            >
+              <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+                <Plus className="size-4" />
+              </span>
+              <TruncatedText className="min-w-0 flex-1 truncate">Create organization</TruncatedText>
+            </DropdownMenuItem>
+          )}
+          {showInvitePeople ? (
+            <DropdownMenuItem asChild disabled={isEditingOrder} className={ORGANIZATION_ACTION_CLASS}>
+              <Link
+                to="/company/settings/members?tab=invites"
+                onClick={(event) => {
+                  if (isEditingOrder) {
+                    event.preventDefault();
+                    return;
+                  }
+                  closeNavigationChrome();
+                }}
+              >
+                <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+                  <UserPlus className="size-4" />
+                </span>
+                <TruncatedText className="min-w-0 flex-1 truncate">
+                  {currentName ? `Invite people to ${currentName}` : "Invite people"}
+                </TruncatedText>
+              </Link>
+            </DropdownMenuItem>
+          ) : null}
+          {session?.session ? (
+            <DropdownMenuItem
+              className={ORGANIZATION_ACTION_CLASS}
               onClick={() => signOutMutation.mutate()}
               disabled={isEditingOrder || signOutMutation.isPending}
             >
-              <LogOut className="size-4" />
-              <span>{signOutMutation.isPending ? "Signing out..." : "Sign out"}</span>
+              <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+                <LogOut className="size-4" />
+              </span>
+              <TruncatedText className="min-w-0 flex-1 truncate">
+                {signOutMutation.isPending ? "Signing out..." : "Sign out"}
+              </TruncatedText>
             </DropdownMenuItem>
-          </>
-        ) : null}
+          ) : null}
+        </FlyoutOptions>
       </DropdownMenuContent>
     </DropdownMenu>
   );

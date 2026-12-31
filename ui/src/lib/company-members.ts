@@ -1,7 +1,8 @@
 import type { CompanyMember, CompanyUserDirectoryEntry } from "@/api/access";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import type { MentionOption } from "@/components/MarkdownEditor";
-import type { Agent, Project } from "@paperclipai/shared";
+import { taskStatusIconProps, type TaskStatusPresentationInput } from "./task-status-presentation";
+import type { Agent, Issue, Project } from "@paperclipai/shared";
 
 export interface CompanyUserProfile {
   label: string;
@@ -12,7 +13,7 @@ type CompanyUserRecord = Pick<CompanyMember, "principalId" | "status" | "user">
   | CompanyUserDirectoryEntry;
 
 function fallbackUserLabel(userId: string): string {
-  if (userId === "local-board") return "Board";
+  if (userId === "local-board") return "Local user";
   return userId.slice(0, 5);
 }
 
@@ -81,18 +82,57 @@ export function buildCompanyUserMentionOptions(
     name: baseMemberLabel(member),
     kind: "user",
     userId: member.principalId,
+    userImage: member.user?.image ?? undefined,
   }));
 }
 
+export function isAgentTaskTarget(
+  agent: Pick<Agent, "status"> & Partial<Pick<Agent, "orgChainHealth" | "appearance">>,
+): boolean {
+  return (
+    agent.status !== "terminated" &&
+    agent.status !== "pending_approval" &&
+    agent.orgChainHealth?.status !== "invalid_org_chain"
+  );
+}
+
+type MentionIssue = Pick<Issue, "id" | "identifier" | "title">
+  & Partial<Pick<Issue, "assigneeAgentId" | "assigneeUserId"> & TaskStatusPresentationInput>;
+
+export function buildIssueMentionOptions(
+  issues?: MentionIssue[] | null | undefined,
+): MentionOption[] {
+  const options: MentionOption[] = [];
+  for (const issue of issues ?? []) {
+    const identifier = issue.identifier?.trim();
+    if (!identifier) continue;
+    const title = issue.title?.trim() ?? "";
+    options.push({
+      id: `issue:${issue.id}`,
+      // `name` carries identifier + title so the picker matches either when
+      // filtering; the dropdown renders the identifier and title separately.
+      name: title ? `${identifier} ${title}` : identifier,
+      kind: "issue",
+      issueId: issue.id,
+      issueIdentifier: identifier,
+      issueAssigneeKey: issue.assigneeAgentId ? `agent:${issue.assigneeAgentId}`
+        : issue.assigneeUserId ? `user:${issue.assigneeUserId}` : undefined,
+      issueStatus: issue.status ? taskStatusIconProps({ ...issue, status: issue.status }) : undefined,
+    });
+  }
+  return options;
+}
+
 export function buildMarkdownMentionOptions(args: {
-  agents?: Array<Pick<Agent, "id" | "name" | "status" | "icon">> | null | undefined;
-  projects?: Array<Pick<Project, "id" | "name" | "color">> | null | undefined;
+  agents?: Array<Pick<Agent, "id" | "name" | "status" | "icon"> & Partial<Pick<Agent, "orgChainHealth" | "appearance">>> | null | undefined;
+  projects?: Array<Pick<Project, "id" | "name" | "color"> & Partial<Pick<Project, "icon">>> | null | undefined;
   members?: CompanyUserRecord[] | null | undefined;
+  issues?: MentionIssue[] | null | undefined;
 }): MentionOption[] {
   const options: MentionOption[] = [
     ...buildCompanyUserMentionOptions(args.members),
     ...[...(args.agents ?? [])]
-      .filter((agent) => agent.status !== "terminated")
+      .filter(isAgentTaskTarget)
       .sort((left, right) => left.name.localeCompare(right.name))
       .map((agent) => ({
         id: `agent:${agent.id}`,
@@ -100,6 +140,7 @@ export function buildMarkdownMentionOptions(args: {
         kind: "agent" as const,
         agentId: agent.id,
         agentIcon: agent.icon,
+        agentAppearance: agent.appearance,
       })),
     ...[...(args.projects ?? [])]
       .sort((left, right) => left.name.localeCompare(right.name))
@@ -109,7 +150,11 @@ export function buildMarkdownMentionOptions(args: {
         kind: "project" as const,
         projectId: project.id,
         projectColor: project.color,
+        ...(project.icon !== undefined ? { projectIcon: project.icon } : {}),
       })),
+    // Issues keep their incoming order (callers pass most-recently-updated first)
+    // so the picker surfaces the freshest tasks before any query is typed.
+    ...buildIssueMentionOptions(args.issues),
   ];
 
   return options;

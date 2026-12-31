@@ -1,14 +1,17 @@
 import type { UIAdapterModule } from "./types";
-import { acpxLocalUIAdapter } from "./acpx-local";
 import { claudeLocalUIAdapter } from "./claude-local";
 import { codexLocalUIAdapter } from "./codex-local";
+import { paperclipRunnerUIAdapter } from "./paperclip-runner";
 import { cursorCloudUIAdapter } from "./cursor-cloud";
 import { cursorLocalUIAdapter } from "./cursor";
 import { geminiLocalUIAdapter } from "./gemini-local";
+import { grokLocalUIAdapter } from "./grok-local";
+import { kimiLocalUIAdapter } from "./kimi-local";
+import { hermesGatewayUIAdapter } from "./hermes-gateway";
+import { hermesLocalUIAdapter } from "./hermes-local";
 import { openCodeLocalUIAdapter } from "./opencode-local";
 import { piLocalUIAdapter } from "./pi-local";
 import { openClawGatewayUIAdapter } from "./openclaw-gateway";
-import { hermesLocalUIAdapter } from "./hermes-local";
 import { processUIAdapter } from "./process";
 import { httpUIAdapter } from "./http";
 import { loadDynamicParser, invalidateDynamicParser, setDynamicParserResultNotifier } from "./dynamic-loader";
@@ -51,11 +54,14 @@ setDynamicParserResultNotifier(notifyAdapterChange);
 
 function registerBuiltInUIAdapters() {
   for (const adapter of [
-    acpxLocalUIAdapter,
     claudeLocalUIAdapter,
     codexLocalUIAdapter,
+    paperclipRunnerUIAdapter,
     cursorCloudUIAdapter,
     geminiLocalUIAdapter,
+    grokLocalUIAdapter,
+    kimiLocalUIAdapter,
+    hermesGatewayUIAdapter,
     hermesLocalUIAdapter,
     openCodeLocalUIAdapter,
     piLocalUIAdapter,
@@ -70,6 +76,11 @@ function registerBuiltInUIAdapters() {
   }
 }
 
+import {
+  clearAdapterTranscriptMaxVisibleEntries,
+  setAdapterTranscriptMaxVisibleEntries,
+} from "./transcript-presentation";
+
 export function registerUIAdapter(adapter: UIAdapterModule): void {
   const existingIndex = uiAdapters.findIndex((entry) => entry.type === adapter.type);
   if (existingIndex >= 0) {
@@ -78,6 +89,10 @@ export function registerUIAdapter(adapter: UIAdapterModule): void {
     uiAdapters.push(adapter);
   }
   adaptersByType.set(adapter.type, adapter);
+  setAdapterTranscriptMaxVisibleEntries(
+    adapter.type,
+    adapter.transcriptPresentation?.maxVisibleEntries,
+  );
   notifyAdapterChange();
 }
 
@@ -88,6 +103,7 @@ export function unregisterUIAdapter(type: string): void {
     uiAdapters.splice(existingIndex, 1);
   }
   adaptersByType.delete(type);
+  clearAdapterTranscriptMaxVisibleEntries(type);
 }
 
 export function findUIAdapter(type: string): UIAdapterModule | null {

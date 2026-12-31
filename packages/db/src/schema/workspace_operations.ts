@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
@@ -12,16 +13,20 @@ import {
 import { companies } from "./companies.js";
 import { executionWorkspaces } from "./execution_workspaces.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
+import { issues } from "./issues.js";
 
 export const workspaceOperations = pgTable(
   "workspace_operations",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    companyId: uuid("company_id").notNull().references(() => companies.id),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     executionWorkspaceId: uuid("execution_workspace_id").references(() => executionWorkspaces.id, {
       onDelete: "set null",
     }),
     heartbeatRunId: uuid("heartbeat_run_id").references(() => heartbeatRuns.id, {
+      onDelete: "set null",
+    }),
+    issueId: uuid("issue_id").references(() => issues.id, {
       onDelete: "set null",
     }),
     phase: text("phase").notNull(),
@@ -53,5 +58,23 @@ export const workspaceOperations = pgTable(
       table.executionWorkspaceId,
       table.startedAt,
     ),
+    companyWorkspaceIssueStartedIdx: index("workspace_operations_company_workspace_issue_started_idx").on(
+      table.companyId,
+      table.executionWorkspaceId,
+      table.issueId,
+      table.startedAt,
+    ),
+    activeOrUncertainIdIdx: index("workspace_operations_active_or_uncertain_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} NOT IN ('succeeded', 'failed', 'cancelled') OR (${table.metadata}->>'uncertain') = 'true'`)
+      .concurrently(),
+    activeStatusIdIdx: index("workspace_operations_active_status_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} IN ('running', 'pending')`)
+      .concurrently(),
+    companyMigrationSucceededIdx: index("workspace_operations_company_migration_succeeded_idx")
+      .on(table.companyId, table.executionWorkspaceId)
+      .where(sql`${table.phase} = 'remote_workspace_migration' AND ${table.status} = 'succeeded'`)
+      .concurrently(),
   }),
 );

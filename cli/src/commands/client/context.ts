@@ -1,11 +1,13 @@
 import { Command } from "commander";
 import pc from "picocolors";
 import {
+  parseCliPersona,
   readContext,
   resolveContextPath,
   resolveProfile,
   setCurrentProfile,
   upsertProfile,
+  type ClientContextProfile,
 } from "../../client/context.js";
 import { printOutput } from "./common.js";
 
@@ -19,6 +21,9 @@ interface ContextOptions {
 interface ContextSetOptions extends ContextOptions {
   apiBase?: string;
   companyId?: string;
+  persona?: "board" | "agent";
+  agentId?: string;
+  agentName?: string;
   apiKeyEnvVarName?: string;
   use?: boolean;
 }
@@ -60,6 +65,9 @@ export function registerContextCommands(program: Command): void {
         current: name === store.currentProfile,
         apiBase: profile.apiBase ?? null,
         companyId: profile.companyId ?? null,
+        persona: profile.persona ?? null,
+        agentId: profile.agentId ?? null,
+        agentName: profile.agentName ?? null,
         apiKeyEnvVarName: profile.apiKeyEnvVarName ?? null,
       }));
       printOutput(rows, { json: opts.json });
@@ -84,6 +92,9 @@ export function registerContextCommands(program: Command): void {
     .option("--profile <name>", "Profile name (default: current profile)")
     .option("--api-base <url>", "Default API base URL")
     .option("--company-id <id>", "Default company ID")
+    .option("--persona <persona>", "Profile persona: user or agent", parseCliPersona)
+    .option("--agent-id <id>", "Default agent ID for agent persona")
+    .option("--agent-name <name>", "Default agent display name")
     .option("--api-key-env-var-name <name>", "Env var containing API key (recommended)")
     .option("--use", "Set this profile as active")
     .option("--json", "Output raw JSON")
@@ -93,11 +104,7 @@ export function registerContextCommands(program: Command): void {
 
       upsertProfile(
         targetProfile,
-        {
-          apiBase: opts.apiBase,
-          companyId: opts.companyId,
-          apiKeyEnvVarName: opts.apiKeyEnvVarName,
-        },
+        buildContextPatch(opts),
         opts.context,
       );
 
@@ -122,4 +129,25 @@ export function registerContextCommands(program: Command): void {
       }
       printOutput(payload, { json: opts.json });
     });
+}
+
+function setIfProvided<K extends keyof ClientContextProfile>(
+  patch: Partial<ClientContextProfile>,
+  key: K,
+  value: ClientContextProfile[K] | undefined,
+): void {
+  if (value !== undefined) {
+    patch[key] = value;
+  }
+}
+
+function buildContextPatch(opts: ContextSetOptions): Partial<ClientContextProfile> {
+  const patch: Partial<ClientContextProfile> = {};
+  setIfProvided(patch, "apiBase", opts.apiBase);
+  setIfProvided(patch, "companyId", opts.companyId);
+  setIfProvided(patch, "persona", opts.persona);
+  setIfProvided(patch, "agentId", opts.agentId);
+  setIfProvided(patch, "agentName", opts.agentName);
+  setIfProvided(patch, "apiKeyEnvVarName", opts.apiKeyEnvVarName);
+  return patch;
 }

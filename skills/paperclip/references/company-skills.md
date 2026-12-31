@@ -1,73 +1,115 @@
 # Company Skills Workflow
 
-Use this reference when a board user, CEO, or manager asks you to find a skill, install it into the company library, or assign it to an agent.
+Use this reference when a user, CEO, or manager asks you to find a skill, install it into the company library, or assign it to an agent.
 
 ## What Exists
 
-- Company skill library: install, inspect, update, and read imported skills for the whole company.
+- App-shipped catalog: a curated set of company skills in `@paperclipai/skills-catalog`, browseable and installable without leaving Paperclip.
+- Company skill library: install, inspect, update, audit, reset, and read company skills for the whole company.
 - Agent skill assignment: add or remove company skills on an existing agent.
 - Hire/create composition: pass `desiredSkills` when creating or hiring an agent so the same assignment model applies immediately.
 
 The canonical model is:
 
-1. install the skill into the company
-2. assign the company skill to the agent
+1. add the skill to the company library — either from the app catalog (`skills install`), an external source (`skills import`), or a managed local skill (`skills create`/`skills scan-projects`)
+2. attach the company skill to the agent (`skills agent sync`)
 3. optionally do step 2 during hire/create with `desiredSkills`
+
+Catalog install ≠ agent attach. Installing a catalog skill only adds the row to
+`company_skills`. The agent will not use it until you sync the agent's desired
+set.
 
 ## Permission Model
 
 - Company skill reads: any same-company actor
-- Company skill mutations: board, CEO, or an agent with the effective `agents:create` capability
+- Company skill mutations: open to same-company actors by default. Missing `skills:create` grants and `canCreateSkills` settings do not deny ordinary skill work; only an explicit company skill policy restriction does. Core safety and company-boundary checks always remain enforced.
 - Agent skill assignment: same permission model as updating that agent
+- Team installs continue to require `agents:create` because they import or create agents in addition to attaching skills.
 
 ## Core Endpoints
 
+App-shipped catalog (read-only browse + company install):
+
+- `GET /api/skills/catalog`
+- `GET /api/skills/catalog/:catalogId`
+- `GET /api/skills/catalog/ref?ref=<id|key|slug>`
+- `GET /api/skills/catalog/:catalogId/files?path=SKILL.md`
+- `POST /api/companies/:companyId/skills/install-catalog`
+
+Company library:
+
 - `GET /api/companies/:companyId/skills`
 - `GET /api/companies/:companyId/skills/:skillId`
+- `GET /api/companies/:companyId/skills/:skillId/files?path=SKILL.md`
+- `POST /api/companies/:companyId/skills` (managed local create)
 - `POST /api/companies/:companyId/skills/import`
 - `POST /api/companies/:companyId/skills/scan-projects`
+- `GET /api/companies/:companyId/skills/:skillId/update-status`
 - `POST /api/companies/:companyId/skills/:skillId/install-update`
+- `POST /api/companies/:companyId/skills/:skillId/audit`
+- `POST /api/companies/:companyId/skills/:skillId/reset`
+- `DELETE /api/companies/:companyId/skills/:skillId`
+
+Agent attach and hire/create composition:
+
 - `GET /api/agents/:agentId/skills`
 - `POST /api/agents/:agentId/skills/sync`
 - `POST /api/companies/:companyId/agent-hires`
 - `POST /api/companies/:companyId/agents`
 
+If a user, CEO, or manager is driving locally, prefer the
+`paperclipai skills` CLI documented in `doc/CLI.md` — it wraps every endpoint
+above, accepts company skill or catalog refs by `id`/`key`/`slug`, and prints
+the same JSON these endpoints return when called with `--json`.
+
 ## Install A Skill Into The Company
 
-Import using a **skills.sh URL**, a key-style source string, a GitHub URL, or a local path.
+Two paths cover the common cases:
 
-### Source types (in order of preference)
+1. **App-shipped catalog** (preferred when the right skill exists in the
+   bundled/optional catalog) — browse it first, then install with the catalog
+   install endpoint. No external network fetch happens.
+2. **External source** (GitHub, local path, or HTTPS URL) — use the
+   import endpoint below.
+
+### App-shipped catalog
+
+Browse, inspect, and install catalog skills before reaching for an external
+source. Bundled skills are the curated defaults for any company; optional
+skills are role- or domain-specific.
+
+```sh
+curl -sS "$PAPERCLIP_API_URL/api/skills/catalog?kind=bundled" \
+  -H "Authorization: Bearer $PAPERCLIP_API_KEY"
+
+curl -sS "$PAPERCLIP_API_URL/api/skills/catalog/ref?ref=github-pr-workflow" \
+  -H "Authorization: Bearer $PAPERCLIP_API_KEY"
+
+curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/install-catalog" \
+  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "catalogSkillId": "paperclipai:bundled:software-development:github-pr-workflow"
+  }'
+```
+
+The install response records provenance (`catalogId`, `catalogKey`,
+`packageVersion`, `originHash`) on the company skill so update/audit/reset
+flows know the pinned origin. `force: true` may replace a same-key
+catalog-managed skill but never bypasses hard-stop audit findings.
+
+### External source import
+
+Import using a GitHub URL, `owner/repo` shorthand, HTTPS URL, or local path.
+
+### Source types
 
 | Source format | Example | When to use |
 |---|---|---|
-| **skills.sh URL** | `https://skills.sh/google-labs-code/stitch-skills/design-md` | When a user gives you a `skills.sh` link. This is the managed skill registry — **always prefer it when available**. |
-| **Key-style string** | `google-labs-code/stitch-skills/design-md` | Shorthand for the same skill — `org/repo/skill-name` format. Equivalent to the skills.sh URL. |
-| **GitHub URL** | `https://github.com/vercel-labs/agent-browser` | When the skill is in a GitHub repo but not on skills.sh. |
+| **GitHub URL** | `https://github.com/vercel-labs/agent-browser` | When the skill is in a GitHub repository (repo, tree subfolder, or `SKILL.md` blob URL). |
+| **GitHub shorthand** | `vercel-labs/agent-browser` | Shorthand for `https://github.com/owner/repo`. |
+| **HTTPS URL** | `https://example.com/skills/my-skill/SKILL.md` | When importing directly from a raw HTTPS `SKILL.md` URL. |
 | **Local path** | `/abs/path/to/skill-dir` | When the skill is on disk (dev/testing only). |
-
-**Critical:** If a user gives you a `https://skills.sh/...` URL, use that URL or its key-style equivalent (`org/repo/skill-name`) as the `source`. Do **not** convert it to a GitHub URL — skills.sh is the managed registry and the source of truth for versioning, discovery, and updates.
-
-### Example: skills.sh import (preferred)
-
-```sh
-curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/import" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "source": "https://skills.sh/google-labs-code/stitch-skills/design-md"
-  }'
-```
-
-Or equivalently using the key-style string:
-
-```sh
-curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/import" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "source": "google-labs-code/stitch-skills/design-md"
-  }'
-```
 
 ### Example: GitHub import
 
@@ -80,11 +122,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/
   }'
 ```
 
-You can also use source strings such as:
-
-- `google-labs-code/stitch-skills/design-md`
-- `vercel-labs/agent-browser/agent-browser`
-- `npx skills add https://github.com/vercel-labs/agent-browser --skill agent-browser`
+You can also use `owner/repo` shorthand such as `vercel-labs/agent-browser`.
 
 If the task is to discover skills from the company project workspaces first:
 
@@ -122,11 +160,18 @@ curl -sS "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/<skill-i
 
 The server persists canonical company skill keys.
 
+The request must include a merge mode:
+
+- `add` adds the named skills and keeps every other assignment.
+- `remove` removes only the named skills.
+- `replace` overwrites the complete desired skill set. Use it only after explicit confirmation.
+
 ```sh
 curl -sS -X POST "$PAPERCLIP_API_URL/api/agents/<agent-id>/skills/sync" \
   -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
+    "mode": "add",
     "desiredSkills": [
       "vercel-labs/agent-browser/agent-browser"
     ]

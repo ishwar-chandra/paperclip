@@ -1,196 +1,285 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { externalConversationStateSql } from "./slack-conversation-state.js";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, companies, issues, projects } from "@paperclipai/db";
+import {
+  agents,
+  assets,
+  companies,
+  issueAttachments,
+  issueWorkProducts,
+  issues,
+  projects,
+} from "@paperclipai/db";
 import {
   COMPANY_SEARCH_MAX_LIMIT,
   COMPANY_SEARCH_MAX_OFFSET,
-  COMPANY_SEARCH_MAX_TOKENS,
-  type CompanySearchIssueSummary,
+  COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS,
+  COMPANY_ARTIFACTS_MAX_LIMIT,
+  COMPANY_ARTIFACTS_MAX_QUERY_LENGTH,
+  ISSUE_PRIORITIES,
+  ISSUE_STATUSES,
+  ISSUE_DISPLAY_STATUSES,
+  type CompanyArtifact,
+  type CompanySearchArtifactSummary,
+  type CompanySearchCountType,
+  type CompanySearchFilterOptionCounts,
+  type CompanySearchIssueFilterKey,
   type CompanySearchQuery,
   type CompanySearchResponse,
   type CompanySearchResult,
-  type CompanySearchResultType,
   type CompanySearchScope,
-  type CompanySearchSnippet,
+  type CompanySearchSort,
+  type CompanySearchUpdatedWithinOption,
 } from "@paperclipai/shared";
+import { companyArtifactsService } from "./company-artifacts.js";
+import {
+  attachmentArtifactSearchCondition,
+  countMatchingDocumentArtifacts,
+  createDocumentArtifactSearchResolver,
+  workProductArtifactSearchCondition,
+} from "./company-artifact-search.js";
+import { companySearchExtractService } from "./company-search-extract.js";
+import {
+  artifactResult,
+  iso,
+  issueResult,
+  priorityRank,
+  routePrefix,
+  scoreSimpleRow,
+  type SimpleSearchRow,
+} from "./company-search-results.js";
+import {
+  createSnippet,
+  enrichIssueSnippets,
+  matchTerms,
+  type IssueSearchRow,
+} from "./company-search-snippets.js";
+import { visibleIssueCondition } from "./issue-visibility.js";
+import { parseTaskSearch, runWithTaskSearchContextProbe, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
+import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
-const MIN_TOKEN_LENGTH = 2;
-const MIN_FUZZY_QUERY_LENGTH = 4;
-const MIN_FUZZY_TOKEN_LENGTH = 4;
-// Cap fuzzy edits using the shorter of (query token, title word) so common
-// 4–5 letter English words don't sweep in noise (e.g. "serach" vs "each").
-const FUZZY_PAIR_LONG_LENGTH = 6;
-const FUZZY_PAIR_LONG_MAX_EDITS = 2;
-const FUZZY_PAIR_MEDIUM_LENGTH = 5;
-const FUZZY_PAIR_MEDIUM_MAX_EDITS = 1;
-const FUZZY_PAIR_SHORT_MAX_EDITS = 0;
-const FUZZY_IDENTIFIER_SIMILARITY_THRESHOLD = 0.45;
-const SNIPPET_MAX_CHARS = 240;
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
 
-type IssueSearchRow = {
-  id: string;
-  identifier: string | null;
-  title: string;
-  description: string | null;
-  status: string;
-  priority: string;
-  assigneeAgentId: string | null;
-  assigneeUserId: string | null;
-  projectId: string | null;
-  updatedAt: Date;
-  score: number | string;
-  matchedFields: string[] | null;
-  commentSnippet: string | null;
-  commentId: string | null;
-  documentSnippet: string | null;
-  documentTitle: string | null;
-  documentKey: string | null;
+type SearchResultWithSort = CompanySearchResult & {
+  sortCreatedAt: string | null;
+  sortPriorityRank: number;
 };
 
-type SimpleSearchRow = {
-  id: string;
-  title: string;
-  description: string | null;
-  role?: string | null;
-  updatedAt: Date;
+type SearchAggregateRow = {
+  kind: string;
+  value: string | null;
+  count: number | string;
 };
-
-function normalizeQuery(query: string) {
-  return query.trim().replace(/\s+/g, " ").toLowerCase();
-}
-
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, "\\$&");
-}
-
-function tokenizeQuery(normalizedQuery: string) {
-  const matches = normalizedQuery.match(/"[^"]+"|[^\s]+/g) ?? [];
-  const tokens: string[] = [];
-  for (const match of matches) {
-    const token = match.replace(/^"|"$/g, "").replace(/^[^\p{L}\p{N}%_\\-]+|[^\p{L}\p{N}%_\\-]+$/gu, "");
-    if (token.length < MIN_TOKEN_LENGTH) continue;
-    if (!tokens.includes(token)) tokens.push(token);
-    if (tokens.length >= COMPANY_SEARCH_MAX_TOKENS) break;
-  }
-  return tokens;
-}
-
-function fuzzyEligibleTokens(tokens: string[]): string[] {
-  return tokens.filter((token) => token.length >= MIN_FUZZY_TOKEN_LENGTH);
-}
 
 function sqlTextArray(values: string[]) {
   if (values.length === 0) return sql`ARRAY[]::text[]`;
   return sql`ARRAY[${sql.join(values.map((value) => sql`${value}`), sql`, `)}]::text[]`;
 }
 
-function tokenMatchExpression(textExpression: SQL, tokenArray: SQL) {
-  return sql<boolean>`
-    EXISTS (
-      SELECT 1
-      FROM unnest(${tokenArray}) AS search_token(value)
-      WHERE lower(coalesce(${textExpression}, '')) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-    )
-  `;
-}
-
 function noMatchSql() {
   return sql<boolean>`false`;
 }
 
-function plainText(value: string | null | undefined) {
-  return (value ?? "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[#>*_~|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+function emptySearchCounts(): Record<CompanySearchCountType, number> {
+  return { issue: 0, comment: 0, document: 0, artifact: 0, agent: 0, project: 0 };
 }
 
-const MARKDOWN_IMAGE_PATTERN = /!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/;
-
-function extractFirstImageUrl(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const match = MARKDOWN_IMAGE_PATTERN.exec(value);
-  return match ? match[1] : null;
-}
-
-function findFirstMatchIndex(value: string, terms: string[]) {
-  const lower = value.toLowerCase();
-  let best = -1;
-  for (const term of terms) {
-    if (term.length === 0) continue;
-    const index = lower.indexOf(term.toLowerCase());
-    if (index >= 0 && (best < 0 || index < best)) best = index;
-  }
-  return best;
-}
-
-function highlightRanges(value: string, terms: string[]) {
-  const lower = value.toLowerCase();
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const term of terms) {
-    const normalized = term.toLowerCase();
-    if (normalized.length === 0) continue;
-    let index = lower.indexOf(normalized);
-    while (index >= 0) {
-      const next = { start: index, end: index + normalized.length };
-      const overlaps = ranges.some((range) => next.start < range.end && next.end > range.start);
-      if (!overlaps) ranges.push(next);
-      index = lower.indexOf(normalized, index + normalized.length);
-    }
-  }
-  return ranges.sort((left, right) => left.start - right.start);
-}
-
-function createSnippet(field: string, label: string, source: string | null | undefined, terms: string[]): CompanySearchSnippet | null {
-  const text = plainText(source);
-  if (!text) return null;
-  const firstMatch = findFirstMatchIndex(text, terms);
-  const windowStart = firstMatch < 0 ? 0 : Math.max(0, firstMatch - 80);
-  const windowEnd = Math.min(text.length, windowStart + SNIPPET_MAX_CHARS);
-  const prefix = windowStart > 0 ? "..." : "";
-  const suffix = windowEnd < text.length ? "..." : "";
-  const slice = text.slice(windowStart, windowEnd).trim();
-  const snippetText = `${prefix}${slice}${suffix}`;
-  const offset = prefix.length - windowStart;
+function emptyFilterOptionCounts(): CompanySearchFilterOptionCounts {
   return {
-    field,
-    label,
-    text: snippetText,
-    highlights: highlightRanges(text, terms)
-      .filter((range) => range.end > windowStart && range.start < windowEnd)
-      .map((range) => ({
-        start: Math.max(0, range.start + offset),
-        end: Math.min(snippetText.length, range.end + offset),
-      })),
+    status: {},
+    displayStatus: {},
+    priority: {},
+    assigneeAgentId: {},
+    assigneeUserId: {},
+    projectId: {},
+    labelId: {},
+    updatedWithin: {},
   };
 }
 
-function iso(value: Date | string | null | undefined) {
+/** Duration used by saved search membership and its deadline consumers. */
+export function companySearchUpdatedWithinMs(value: string | undefined): number | null {
   if (!value) return null;
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+  const match = /^(\d+)(h|d|w|m)$/.exec(value);
+  if (!match) return null;
+  const amount = Number.parseInt(match[1]!, 10);
+  const unit = match[2];
+  const hours = unit === "h" ? amount : unit === "d" ? amount * 24 : unit === "w" ? amount * 24 * 7 : amount * 24 * 30;
+  return hours * 60 * 60 * 1000;
 }
 
-function routePrefix(issuePrefix: string | null | undefined) {
-  return issuePrefix?.trim() || "company";
+function updatedWithinStart(value: string | undefined, now = new Date()): Date | null {
+  const duration = companySearchUpdatedWithinMs(value);
+  return duration === null ? null : new Date(now.getTime() - duration);
 }
 
-function issueHref(prefix: string, issue: { id: string; identifier: string | null }, suffix = "") {
-  return `/${prefix}/issues/${encodeURIComponent(issue.identifier ?? issue.id)}${suffix}`;
+function issueOnlyFiltersActive(query: CompanySearchQuery) {
+  return (query.status.length > 0 || query.displayStatus.length > 0)
+    || query.priority.length > 0
+    || query.assigneeAgentId !== undefined
+    || Boolean(query.assigneeUserId)
+    || Boolean(query.projectId)
+    || Boolean(query.labelId)
+    || Boolean(query.updatedWithin)
+    || Boolean(query.updatedAfter);
 }
 
-function matchTerms(normalizedQuery: string, tokens: string[]) {
-  return [normalizedQuery, ...tokens].filter((term, index, terms) => term.length > 0 && terms.indexOf(term) === index);
+function activeIssueFilters(query: CompanySearchQuery): Array<{ key: CompanySearchIssueFilterKey; values: string[] }> {
+  const filters: Array<{ key: CompanySearchIssueFilterKey; values: string[] }> = [];
+  if (query.status.length > 0 || query.displayStatus.length > 0) filters.push({ key: "status", values: [...query.status, ...query.displayStatus] });
+  if (query.assigneeAgentId !== undefined) filters.push({ key: "assigneeAgentId", values: [query.assigneeAgentId ?? "null"] });
+  if (query.assigneeUserId) filters.push({ key: "assigneeUserId", values: [query.assigneeUserId] });
+  if (query.projectId) filters.push({ key: "projectId", values: [query.projectId] });
+  if (query.labelId) filters.push({ key: "labelId", values: [query.labelId] });
+  if (query.priority.length > 0) filters.push({ key: "priority", values: query.priority });
+  if (query.updatedWithin) filters.push({ key: "updatedWithin", values: [query.updatedWithin] });
+  if (query.updatedAfter) filters.push({ key: "updatedAfter", values: [query.updatedAfter] });
+  return filters;
 }
 
-function makeCounts(results: CompanySearchResult[]) {
-  const counts: Record<CompanySearchResultType, number> = { issue: 0, agent: 0, project: 0 };
-  for (const result of results) counts[result.type] += 1;
-  return counts;
+function queryWithoutFilter(query: CompanySearchQuery, key: CompanySearchIssueFilterKey): CompanySearchQuery {
+  return {
+    ...query,
+    status: key === "status" ? [] : query.status,
+    displayStatus: key === "status" ? [] : query.displayStatus,
+    priority: key === "priority" ? [] : query.priority,
+    assigneeAgentId: key === "assigneeAgentId" ? undefined : query.assigneeAgentId,
+    assigneeUserId: key === "assigneeUserId" ? undefined : query.assigneeUserId,
+    projectId: key === "projectId" ? undefined : query.projectId,
+    labelId: key === "labelId" ? undefined : query.labelId,
+    updatedWithin: key === "updatedWithin" ? undefined : query.updatedWithin,
+    updatedAfter: key === "updatedAfter" ? undefined : query.updatedAfter,
+  };
+}
+
+function queryWithoutIssueFilters(query: CompanySearchQuery): CompanySearchQuery {
+  return {
+    ...query,
+    status: [],
+    displayStatus: [],
+    priority: [],
+    assigneeAgentId: undefined,
+    assigneeUserId: undefined,
+    projectId: undefined,
+    labelId: undefined,
+    updatedWithin: undefined,
+    updatedAfter: undefined,
+  };
+}
+
+function issueFilterConditions(companyId: string, query: CompanySearchQuery, omit?: CompanySearchIssueFilterKey): SQL[] {
+  const conditions: SQL[] = [];
+  if (omit !== "status" && query.displayStatus.length) conditions.push(inArray(issueDisplayStatusSql(), query.displayStatus));
+  if (omit !== "status" && query.status.length > 0) {
+    conditions.push(query.status.length === 1 ? eq(issues.status, query.status[0]!) : inArray(issues.status, query.status));
+  }
+  if (omit !== "priority" && query.priority.length > 0) {
+    conditions.push(query.priority.length === 1 ? eq(issues.priority, query.priority[0]!) : inArray(issues.priority, query.priority));
+  }
+  if (omit !== "assigneeAgentId" && query.assigneeAgentId !== undefined) {
+    conditions.push(query.assigneeAgentId === null ? isNull(issues.assigneeAgentId) : eq(issues.assigneeAgentId, query.assigneeAgentId));
+  }
+  if (omit !== "assigneeUserId" && query.assigneeUserId) {
+    conditions.push(eq(issues.assigneeUserId, query.assigneeUserId));
+  }
+  if (omit !== "projectId" && query.projectId) conditions.push(eq(issues.projectId, query.projectId));
+  if (omit !== "labelId" && query.labelId) {
+    conditions.push(sql<boolean>`
+      EXISTS (
+        SELECT 1
+        FROM issue_labels search_filter_labels
+        WHERE search_filter_labels.company_id = ${companyId}
+          AND search_filter_labels.issue_id = ${issues.id}
+          AND search_filter_labels.label_id = ${query.labelId}
+      )
+    `);
+  }
+  if (omit !== "updatedWithin") {
+    const updatedWithin = updatedWithinStart(query.updatedWithin);
+    if (updatedWithin) conditions.push(gte(issues.updatedAt, updatedWithin));
+  }
+  if (omit !== "updatedAfter" && query.updatedAfter) {
+    conditions.push(gte(issues.updatedAt, new Date(query.updatedAfter)));
+  }
+  return conditions;
+}
+
+// Facet conditions expressed against the `m` alias of the aggregate
+// matched-issues CTE (plain columns, no drizzle table references).
+function matchedFacetConditions(companyId: string, query: CompanySearchQuery, omit?: CompanySearchIssueFilterKey): SQL[] {
+  const conditions: SQL[] = [];
+  if (omit !== "status" && query.displayStatus.length) conditions.push(sql`m.display_status = ANY(${sqlTextArray(query.displayStatus)})`);
+  if (omit !== "status" && query.status.length > 0) {
+    conditions.push(sql`m.status = ANY(${sqlTextArray(query.status)})`);
+  }
+  if (omit !== "priority" && query.priority.length > 0) {
+    conditions.push(sql`m.priority = ANY(${sqlTextArray(query.priority)})`);
+  }
+  if (omit !== "assigneeAgentId" && query.assigneeAgentId !== undefined) {
+    conditions.push(query.assigneeAgentId === null
+      ? sql`m.assignee_agent_id IS NULL`
+      : sql`m.assignee_agent_id = ${query.assigneeAgentId}`);
+  }
+  if (omit !== "assigneeUserId" && query.assigneeUserId) {
+    conditions.push(sql`m.assignee_user_id = ${query.assigneeUserId}`);
+  }
+  if (omit !== "projectId" && query.projectId) {
+    conditions.push(sql`m.project_id = ${query.projectId}`);
+  }
+  if (omit !== "labelId" && query.labelId) {
+    conditions.push(sql`
+      EXISTS (
+        SELECT 1
+        FROM issue_labels facet_filter_labels
+        WHERE facet_filter_labels.company_id = ${companyId}
+          AND facet_filter_labels.issue_id = m.id
+          AND facet_filter_labels.label_id = ${query.labelId}
+      )
+    `);
+  }
+  if (omit !== "updatedWithin") {
+    const updatedWithin = updatedWithinStart(query.updatedWithin);
+    // ISO strings: raw sql params bypass drizzle's column-level Date mapping.
+    if (updatedWithin) conditions.push(sql`m.updated_at >= ${updatedWithin.toISOString()}::timestamptz`);
+  }
+  if (omit !== "updatedAfter" && query.updatedAfter) {
+    conditions.push(sql`m.updated_at >= ${new Date(query.updatedAfter).toISOString()}::timestamptz`);
+  }
+  return conditions;
+}
+
+function stripInternalSortFields(result: SearchResultWithSort): CompanySearchResult {
+  const { sortCreatedAt: _sortCreatedAt, sortPriorityRank: _sortPriorityRank, ...publicResult } = result;
+  return publicResult;
+}
+
+function compareSearchResults(sort: CompanySearchSort) {
+  return (left: SearchResultWithSort, right: SearchResultWithSort) => {
+    if (sort === "updated") {
+      const updated = (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "");
+      if (updated !== 0) return updated;
+      if (right.score !== left.score) return right.score - left.score;
+    } else if (sort === "created") {
+      const created = (right.sortCreatedAt ?? "").localeCompare(left.sortCreatedAt ?? "");
+      if (created !== 0) return created;
+      const updated = (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "");
+      if (updated !== 0) return updated;
+    } else if (sort === "priority") {
+      const priority = left.sortPriorityRank - right.sortPriorityRank;
+      if (priority !== 0) return priority;
+      const updated = (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "");
+      if (updated !== 0) return updated;
+      if (right.score !== left.score) return right.score - left.score;
+    } else {
+      if (right.score !== left.score) return right.score - left.score;
+      const updated = (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "");
+      if (updated !== 0) return updated;
+    }
+    return right.id.localeCompare(left.id);
+  };
 }
 
 function scopeIncludesIssues(scope: CompanySearchScope) {
@@ -201,94 +290,17 @@ function scopeIncludesAgents(scope: CompanySearchScope) {
   return scope === "all" || scope === "agents";
 }
 
+function scopeIncludesArtifacts(scope: CompanySearchScope) {
+  return scope === "all" || scope === "artifacts";
+}
+
 function scopeIncludesProjects(scope: CompanySearchScope) {
   return scope === "all" || scope === "projects";
 }
 
-function issueSearchCondition(scope: CompanySearchScope, input: {
-  issueTextMatch: SQL<boolean>;
-  commentMatch: SQL<boolean>;
-  documentMatch: SQL<boolean>;
-  fuzzyMatch: SQL<boolean>;
-}) {
-  if (scope === "comments") return input.commentMatch;
-  if (scope === "documents") return input.documentMatch;
-  if (scope === "issues") return sql<boolean>`(${input.issueTextMatch} OR ${input.fuzzyMatch})`;
-  return sql<boolean>`(${input.issueTextMatch} OR ${input.commentMatch} OR ${input.documentMatch} OR ${input.fuzzyMatch})`;
-}
-
-function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: string, tokens: string[]) {
-  const terms = matchTerms(normalizedQuery, tokens);
-  const matchedFields = new Set(row.matchedFields ?? []);
-  const candidates: Array<CompanySearchSnippet | null> = [];
-  if (matchedFields.has("identifier")) {
-    candidates.push(createSnippet("identifier", "Identifier", row.identifier, terms));
-  }
-  if (matchedFields.has("title")) {
-    candidates.push(createSnippet("title", "Title", row.title, terms));
-  }
-  if (matchedFields.has("comment")) {
-    candidates.push(createSnippet("comment", "Comment", row.commentSnippet, terms));
-  }
-  if (matchedFields.has("document")) {
-    candidates.push(createSnippet("document", row.documentTitle || "Document", row.documentSnippet, terms));
-  }
-  if (matchedFields.has("description")) {
-    candidates.push(createSnippet("description", "Description", row.description, terms));
-  }
-  return candidates.filter((snippet): snippet is CompanySearchSnippet => Boolean(snippet)).slice(0, 2);
-}
-
-function issueResult(row: IssueSearchRow, prefix: string, normalizedQuery: string, tokens: string[]): CompanySearchResult {
-  const snippets = selectPrimarySnippets(row, normalizedQuery, tokens);
-  const sourceLabel = snippets[0]?.label ?? null;
-  const documentSuffix = row.documentKey ? `#document-${encodeURIComponent(row.documentKey)}` : "";
-  const commentSuffix = row.commentId ? `#comment-${encodeURIComponent(row.commentId)}` : "";
-  const suffix = row.commentId ? commentSuffix : documentSuffix;
-  const issue: CompanySearchIssueSummary = {
-    id: row.id,
-    identifier: row.identifier,
-    title: row.title,
-    status: row.status as CompanySearchIssueSummary["status"],
-    priority: row.priority as CompanySearchIssueSummary["priority"],
-    assigneeAgentId: row.assigneeAgentId,
-    assigneeUserId: row.assigneeUserId,
-    projectId: row.projectId,
-    updatedAt: iso(row.updatedAt)!,
-  };
-  const previewImageUrl =
-    extractFirstImageUrl(row.description) ??
-    extractFirstImageUrl(row.commentSnippet) ??
-    extractFirstImageUrl(row.documentSnippet);
-  return {
-    id: row.id,
-    type: "issue",
-    score: Number(row.score),
-    title: row.identifier ? `${row.identifier} ${row.title}` : row.title,
-    href: issueHref(prefix, row, suffix),
-    matchedFields: row.matchedFields ?? [],
-    sourceLabel,
-    snippet: snippets[0]?.text ?? null,
-    snippets,
-    issue,
-    updatedAt: issue.updatedAt,
-    previewImageUrl,
-  };
-}
-
-function scoreSimpleRow(row: SimpleSearchRow, normalizedQuery: string, tokens: string[]) {
-  const haystack = [row.title, row.description, row.role].filter(Boolean).join(" ").toLowerCase();
-  let score = haystack.includes(normalizedQuery) ? 90 : 0;
-  for (const token of tokens) {
-    if (haystack.includes(token)) score += 20;
-  }
-  if (row.title.toLowerCase().startsWith(normalizedQuery)) score += 80;
-  return score;
-}
-
-function simpleTextCondition(fields: SQL[], containsPattern: string, tokenArray: SQL) {
-  const phraseConditions = fields.map((field) => sql<boolean>`lower(coalesce(${field}, '')) LIKE ${containsPattern} ESCAPE '\\'`);
-  const tokenConditions = fields.map((field) => tokenMatchExpression(field, tokenArray));
+function simpleTextCondition(fields: SQL[], containsPattern: string, tokenPatternArray: SQL) {
+  const phraseConditions = fields.map((field) => sql<boolean>`${field} ILIKE ${containsPattern}`);
+  const tokenConditions = fields.map((field) => sql<boolean>`${field} ILIKE ANY(${tokenPatternArray})`);
   return sql<boolean>`(${sql.join([...phraseConditions, ...tokenConditions], sql` OR `)})`;
 }
 
@@ -299,348 +311,642 @@ export function companySearchBranchFetchLimit(limit: number, offset = 0) {
 }
 
 export function companySearchService(db: Db) {
+  const extractService = companySearchExtractService(db);
   return {
-    search: async (companyId: string, query: CompanySearchQuery): Promise<CompanySearchResponse> => {
-      const normalizedQuery = normalizeQuery(query.q);
-      const tokens = tokenizeQuery(normalizedQuery);
+    extract: extractService.extract,
+    search: async (
+      companyId: string,
+      query: CompanySearchQuery,
+      options?: { issueReadCondition?: SQL<boolean>; projectReadCondition?: SQL<boolean>; onNextMembershipChange?: (at: Date | null) => void;
+        /** Restrict result kinds before pagination; retain the requested text-match scope. */
+        issueResultsOnly?: boolean },
+    ): Promise<CompanySearchResponse> => {
+      const taskSearch = parseTaskSearch(query.q);
+      const normalizedQuery = taskSearch.normalizedQuery;
+      const hasSearchText = normalizedQuery.length > 0;
+      const tokens = taskSearch.tokens;
       const scope = query.scope;
+      const sort = query.sort;
       const limit = query.limit;
       const offset = query.offset;
-      const emptyCounts: Record<CompanySearchResultType, number> = { issue: 0, agent: 0, project: 0 };
-      if (normalizedQuery.length === 0) {
+      if ((!hasSearchText && !issueOnlyFiltersActive(query)) || (options?.issueResultsOnly && !scopeIncludesIssues(scope))) {
+        options?.onNextMembershipChange?.(null);
         return {
           query: query.q,
           normalizedQuery,
           scope,
+          sort,
           limit,
           offset,
           results: [],
-          countsByType: emptyCounts,
+          countsByType: emptySearchCounts(),
+          filterOptionCounts: emptyFilterOptionCounts(),
+          zeroResults: null,
           hasMore: false,
         };
       }
 
-      const company = await db
-        .select({ issuePrefix: companies.issuePrefix })
-        .from(companies)
-        .where(eq(companies.id, companyId))
-        .then((rows) => rows[0] ?? null);
-      const prefix = routePrefix(company?.issuePrefix);
       const fetchLimit = companySearchBranchFetchLimit(limit, offset);
-      const escapedTokens = tokens.map(escapeLikePattern);
-      const tokenArray = sqlTextArray(escapedTokens);
-      const fuzzyTokens = fuzzyEligibleTokens(tokens);
-      const fuzzyTokenArray = sqlTextArray(fuzzyTokens);
-      const escapedQuery = escapeLikePattern(normalizedQuery);
-      const containsPattern = `%${escapedQuery}%`;
-      const startsWithPattern = `${escapedQuery}%`;
-      const fuzzyEnabled = normalizedQuery.length >= MIN_FUZZY_QUERY_LENGTH && !/[\\%_]/.test(normalizedQuery);
-      const fuzzyTokensEnabled = fuzzyEnabled && fuzzyTokens.length > 0;
-
-      const titlePhraseMatch = sql<boolean>`lower(${issues.title}) LIKE ${containsPattern} ESCAPE '\\'`;
-      const titleStartsWith = sql<boolean>`lower(${issues.title}) LIKE ${startsWithPattern} ESCAPE '\\'`;
-      const identifierPhraseMatch = sql<boolean>`lower(coalesce(${issues.identifier}, '')) LIKE ${containsPattern} ESCAPE '\\'`;
-      const identifierStartsWith = sql<boolean>`lower(coalesce(${issues.identifier}, '')) LIKE ${startsWithPattern} ESCAPE '\\'`;
-      const descriptionPhraseMatch = sql<boolean>`lower(coalesce(${issues.description}, '')) LIKE ${containsPattern} ESCAPE '\\'`;
-      const titleTokenMatch = tokenMatchExpression(sql`${issues.title}`, tokenArray);
-      const identifierTokenMatch = tokenMatchExpression(sql`${issues.identifier}`, tokenArray);
-      const descriptionTokenMatch = tokenMatchExpression(sql`${issues.description}`, tokenArray);
-      const issueTextMatch = sql<boolean>`
-        ${titlePhraseMatch}
-        OR ${identifierPhraseMatch}
-        OR ${descriptionPhraseMatch}
-        OR ${titleTokenMatch}
-        OR ${identifierTokenMatch}
-        OR ${descriptionTokenMatch}
-      `;
-      const commentMatch = sql<boolean>`
-        EXISTS (
-          SELECT 1
-          FROM issue_comments search_comments
-          WHERE search_comments.company_id = ${companyId}
-            AND search_comments.issue_id = issues.id
-            AND (
-              lower(search_comments.body) LIKE ${containsPattern} ESCAPE '\\'
-              OR ${tokenMatchExpression(sql`search_comments.body`, tokenArray)}
-            )
-        )
-      `;
-      const documentMatch = sql<boolean>`
-        EXISTS (
-          SELECT 1
-          FROM issue_documents search_issue_documents
-          INNER JOIN documents search_documents
-            ON search_documents.id = search_issue_documents.document_id
-          WHERE search_issue_documents.company_id = ${companyId}
-            AND search_documents.company_id = ${companyId}
-            AND search_issue_documents.issue_id = issues.id
-            AND (
-              lower(coalesce(search_documents.title, '')) LIKE ${containsPattern} ESCAPE '\\'
-              OR lower(search_documents.latest_body) LIKE ${containsPattern} ESCAPE '\\'
-              OR ${tokenMatchExpression(sql`search_documents.title`, tokenArray)}
-              OR ${tokenMatchExpression(sql`search_documents.latest_body`, tokenArray)}
-            )
-        )
-      `;
-      // Each query token (length >= MIN_FUZZY_TOKEN_LENGTH) must have at least
-      // one title word within Levenshtein edit distance. This handles typos
-      // like "serach" -> "search" (transposition) and "mibile" -> "mobile"
-      // (substitution) without the trigram noise that drop-character variants
-      // produced (e.g. "serac" matching "service"). Edit budget is gated on
-      // the SHORTER of the two strings so 4–5 letter English words don't get
-      // swept in by lev=2 collisions.
-      const fuzzyMaxEditsExpr = sql.raw(
-        `CASE
-          WHEN least(length(qt.value), length(title_word.value)) >= ${FUZZY_PAIR_LONG_LENGTH} THEN ${FUZZY_PAIR_LONG_MAX_EDITS}
-          WHEN least(length(qt.value), length(title_word.value)) >= ${FUZZY_PAIR_MEDIUM_LENGTH} THEN ${FUZZY_PAIR_MEDIUM_MAX_EDITS}
-          ELSE ${FUZZY_PAIR_SHORT_MAX_EDITS}
-        END`,
-      );
-      const fuzzyMinTitleWordLengthExpr = sql.raw(`${MIN_FUZZY_TOKEN_LENGTH}`);
-      const fuzzyTokenTitleMatch = fuzzyTokensEnabled
-        ? sql<boolean>`
-          coalesce((
-            SELECT bool_and(
-              EXISTS (
-                SELECT 1
-                FROM regexp_split_to_table(lower(${issues.title}), '[^a-z0-9]+') AS title_word(value)
-                WHERE length(title_word.value) >= ${fuzzyMinTitleWordLengthExpr}
-                  AND levenshtein_less_equal(qt.value, title_word.value, ${fuzzyMaxEditsExpr}) <= ${fuzzyMaxEditsExpr}
-              )
-            )
-            FROM unnest(${fuzzyTokenArray}) AS qt(value)
-          ), false)
-        `
-        : noMatchSql();
-      const fuzzyIdentifierMatch = fuzzyEnabled
-        ? sql<boolean>`similarity(lower(coalesce(${issues.identifier}, '')), ${normalizedQuery}) >= ${FUZZY_IDENTIFIER_SIMILARITY_THRESHOLD}`
-        : noMatchSql();
-      const fuzzyMatch = sql<boolean>`(${fuzzyTokenTitleMatch} OR ${fuzzyIdentifierMatch})`;
-      const tokenCoverage = sql<number>`
-        (
-          SELECT count(*)::int
-          FROM unnest(${tokenArray}) AS search_token(value)
-          WHERE lower(${issues.title}) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-            OR lower(coalesce(${issues.identifier}, '')) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-            OR lower(coalesce(${issues.description}, '')) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-            OR EXISTS (
-              SELECT 1
-              FROM issue_comments coverage_comments
-              WHERE coverage_comments.company_id = ${companyId}
-                AND coverage_comments.issue_id = issues.id
-                AND lower(coverage_comments.body) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-            )
-            OR EXISTS (
-              SELECT 1
-              FROM issue_documents coverage_issue_documents
-              INNER JOIN documents coverage_documents
-                ON coverage_documents.id = coverage_issue_documents.document_id
-              WHERE coverage_issue_documents.company_id = ${companyId}
-                AND coverage_documents.company_id = ${companyId}
-                AND coverage_issue_documents.issue_id = issues.id
-                AND (
-                  lower(coalesce(coverage_documents.title, '')) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-                  OR lower(coverage_documents.latest_body) LIKE '%' || search_token.value || '%' ESCAPE '\\'
-                )
-            )
-        )
-      `;
+      const fetchLimitSql = sqlPositiveIntLiteral(fetchLimit);
+      const tokenPatternArray = sqlTextArray(taskSearch.patterns);
+      const containsPattern = hasSearchText && tokens.length > 0 ? taskSearch.containsPattern : "__paperclip_no_match__";
       const tokenCount = tokens.length;
-      const allTokensMatch = tokenCount > 0
-        ? sql<boolean>`${tokenCoverage} = ${tokenCount}`
-        : noMatchSql();
-      const score = sql<number>`
-        (
-          CASE WHEN lower(coalesce(${issues.identifier}, '')) = ${normalizedQuery} THEN 1200 ELSE 0 END
-          + CASE WHEN ${identifierStartsWith} THEN 700 ELSE 0 END
-          + CASE WHEN lower(${issues.title}) = ${normalizedQuery} THEN 900 ELSE 0 END
-          + CASE WHEN ${titleStartsWith} THEN 550 ELSE 0 END
-          + CASE WHEN ${titlePhraseMatch} THEN 350 ELSE 0 END
-          + CASE WHEN ${identifierPhraseMatch} THEN 320 ELSE 0 END
-          + CASE WHEN ${commentMatch} THEN 180 ELSE 0 END
-          + CASE WHEN ${documentMatch} THEN 170 ELSE 0 END
-          + CASE WHEN ${descriptionPhraseMatch} THEN 120 ELSE 0 END
-          + CASE WHEN ${allTokensMatch} THEN 260 ELSE 0 END
-          + (${tokenCoverage} * 70)
-          + CASE WHEN ${fuzzyMatch} THEN 110 ELSE 0 END
-          + CASE ${issues.status} WHEN 'done' THEN 0 WHEN 'cancelled' THEN -30 ELSE 20 END
-        )::double precision
-      `;
-      const matchedFields = sql<string[]>`
-        array_remove(ARRAY[
-          CASE WHEN ${identifierPhraseMatch} OR ${identifierTokenMatch} OR ${fuzzyIdentifierMatch} THEN 'identifier' END,
-          CASE WHEN ${titlePhraseMatch} OR ${titleTokenMatch} OR ${fuzzyTokenTitleMatch} THEN 'title' END,
-          CASE WHEN ${descriptionPhraseMatch} OR ${descriptionTokenMatch} THEN 'description' END,
-          CASE WHEN ${commentMatch} THEN 'comment' END,
-          CASE WHEN ${documentMatch} THEN 'document' END
-        ], NULL)::text[]
-      `;
 
-      const issueRows = scopeIncludesIssues(scope)
-        ? await db
-          .select({
-            id: issues.id,
-            identifier: issues.identifier,
-            title: issues.title,
-            description: issues.description,
-            status: issues.status,
-            priority: issues.priority,
-            assigneeAgentId: issues.assigneeAgentId,
-            assigneeUserId: issues.assigneeUserId,
-            projectId: issues.projectId,
-            updatedAt: issues.updatedAt,
-            score,
-            matchedFields,
-            commentSnippet: sql<string | null>`
-              (
-                SELECT search_comments.body
-                FROM issue_comments search_comments
-                WHERE search_comments.company_id = ${companyId}
-                  AND search_comments.issue_id = issues.id
-                  AND (
-                    lower(search_comments.body) LIKE ${containsPattern} ESCAPE '\\'
-                    OR ${tokenMatchExpression(sql`search_comments.body`, tokenArray)}
-                  )
-                ORDER BY
-                  CASE WHEN lower(search_comments.body) LIKE ${containsPattern} ESCAPE '\\' THEN 0 ELSE 1 END,
-                  search_comments.updated_at DESC,
-                  search_comments.id DESC
-                LIMIT 1
-              )
-            `,
-            commentId: sql<string | null>`
-              (
-                SELECT search_comments.id
-                FROM issue_comments search_comments
-                WHERE search_comments.company_id = ${companyId}
-                  AND search_comments.issue_id = issues.id
-                  AND (
-                    lower(search_comments.body) LIKE ${containsPattern} ESCAPE '\\'
-                    OR ${tokenMatchExpression(sql`search_comments.body`, tokenArray)}
-                  )
-                ORDER BY
-                  CASE WHEN lower(search_comments.body) LIKE ${containsPattern} ESCAPE '\\' THEN 0 ELSE 1 END,
-                  search_comments.updated_at DESC,
-                  search_comments.id DESC
-                LIMIT 1
-              )
-            `,
-            documentSnippet: sql<string | null>`
-              (
-                SELECT search_documents.latest_body
-                FROM issue_documents search_issue_documents
-                INNER JOIN documents search_documents
-                  ON search_documents.id = search_issue_documents.document_id
-                WHERE search_issue_documents.company_id = ${companyId}
-                  AND search_documents.company_id = ${companyId}
-                  AND search_issue_documents.issue_id = issues.id
-                  AND (
-                    lower(coalesce(search_documents.title, '')) LIKE ${containsPattern} ESCAPE '\\'
-                    OR lower(search_documents.latest_body) LIKE ${containsPattern} ESCAPE '\\'
-                    OR ${tokenMatchExpression(sql`search_documents.title`, tokenArray)}
-                    OR ${tokenMatchExpression(sql`search_documents.latest_body`, tokenArray)}
-                  )
-                ORDER BY
-                  CASE
-                    WHEN lower(coalesce(search_documents.title, '')) LIKE ${containsPattern} ESCAPE '\\' THEN 0
-                    WHEN lower(search_documents.latest_body) LIKE ${containsPattern} ESCAPE '\\' THEN 1
-                    ELSE 2
-                  END,
-                  search_documents.updated_at DESC,
-                  search_documents.id DESC
-                LIMIT 1
-              )
-            `,
-            documentTitle: sql<string | null>`
-              (
-                SELECT search_documents.title
-                FROM issue_documents search_issue_documents
-                INNER JOIN documents search_documents
-                  ON search_documents.id = search_issue_documents.document_id
-                WHERE search_issue_documents.company_id = ${companyId}
-                  AND search_documents.company_id = ${companyId}
-                  AND search_issue_documents.issue_id = issues.id
-                  AND (
-                    lower(coalesce(search_documents.title, '')) LIKE ${containsPattern} ESCAPE '\\'
-                    OR lower(search_documents.latest_body) LIKE ${containsPattern} ESCAPE '\\'
-                    OR ${tokenMatchExpression(sql`search_documents.title`, tokenArray)}
-                    OR ${tokenMatchExpression(sql`search_documents.latest_body`, tokenArray)}
-                  )
-                ORDER BY search_documents.updated_at DESC, search_documents.id DESC
-                LIMIT 1
-              )
-            `,
-            documentKey: sql<string | null>`
-              (
-                SELECT search_issue_documents.key
-                FROM issue_documents search_issue_documents
-                INNER JOIN documents search_documents
-                  ON search_documents.id = search_issue_documents.document_id
-                WHERE search_issue_documents.company_id = ${companyId}
-                  AND search_documents.company_id = ${companyId}
-                  AND search_issue_documents.issue_id = issues.id
-                  AND (
-                    lower(coalesce(search_documents.title, '')) LIKE ${containsPattern} ESCAPE '\\'
-                    OR lower(search_documents.latest_body) LIKE ${containsPattern} ESCAPE '\\'
-                    OR ${tokenMatchExpression(sql`search_documents.title`, tokenArray)}
-                    OR ${tokenMatchExpression(sql`search_documents.latest_body`, tokenArray)}
-                  )
-                ORDER BY search_documents.updated_at DESC, search_documents.id DESC
-                LIMIT 1
-              )
-            `,
-          })
-          .from(issues)
-          .where(and(
-            eq(issues.companyId, companyId),
-            isNull(issues.hiddenAt),
-            issueSearchCondition(scope, { issueTextMatch, commentMatch, documentMatch, fuzzyMatch }),
-          ))
-          .orderBy(desc(score), desc(issues.updatedAt), desc(issues.id))
-          .limit(fetchLimit)
-        : [];
+      const issueFilters = issueFilterConditions(companyId, query);
+      const hasIssueOnlyFilters = issueOnlyFiltersActive(query);
 
+      // Scope conditions over precomputed flag columns (alias-qualified).
+      function flagTextMatch(alias: string) {
+        return sql<boolean>`(${sql.raw(alias)}.issue_coverage = ${tokenCount}
+          OR ${sql.raw(alias)}.ident_exact OR ${sql.raw(alias)}.ident_starts)`;
+      }
+      function flagFuzzyMatch(alias: string) {
+        return sql<boolean>`${sql.raw(alias)}.fuzzy_title`;
+      }
+      function flagScopeCondition(alias: string, forScope: CompanySearchScope): SQL<boolean> {
+        if (!hasSearchText) {
+          return forScope === "comments" || forScope === "documents" ? noMatchSql() : sql<boolean>`true`;
+        }
+        if (forScope === "comments") return sql<boolean>`${sql.raw(alias)}.comment_match`;
+        if (forScope === "documents") return sql<boolean>`${sql.raw(alias)}.document_match`;
+        if (forScope === "issues") return sql<boolean>`(${flagTextMatch(alias)} OR ${flagFuzzyMatch(alias)})`;
+        return sql<boolean>`true`;
+      }
+
+      // --- combined issue results + aggregates statement ---------------------
+      // One statement computes everything issue-side: the comment/document
+      // match sets and the matched-issues CTE (flags + per-token coverage) are
+      // materialized once, then a UNION ALL fans out into the ranked result
+      // page and every count (type counts, facet option counts, updated-within
+      // buckets, and totals for zero-result recovery) as cheap aggregations.
+      type IssueAggregates = {
+        typeCounts: { issue: number; comment: number; document: number };
+        filterOptionCounts: CompanySearchFilterOptionCounts;
+        totals: { current: number; unfiltered: number; omit: Partial<Record<CompanySearchIssueFilterKey, number>> };
+      };
+      type IssueSearchData = {
+        rows: IssueSearchRow[];
+        aggregates: IssueAggregates;
+        externalStateById: Map<string, "active" | "waiting" | null>;
+        blockerAttention: Awaited<ReturnType<typeof listIssueStatusBlockerAttention>>;
+      };
+
+      async function fetchIssueSearchData(): Promise<IssueSearchData> {
+        if (!scopeIncludesIssues(scope)) {
+          options?.onNextMembershipChange?.(null);
+          return {
+            rows: [],
+            aggregates: {
+              typeCounts: { issue: 0, comment: 0, document: 0 },
+              filterOptionCounts: emptyFilterOptionCounts(),
+              totals: { current: 0, unfiltered: 0, omit: {} },
+            },
+            externalStateById: new Map(),
+            blockerAttention: new Map(),
+          };
+        }
+        const filtersActive = activeIssueFilters(query);
+        const scopeCond = flagScopeCondition("m", scope);
+        const optionCond = scopeIncludesIssues(scope) ? scopeCond : flagScopeCondition("m", "all");
+        const titleCond: SQL<boolean> = hasSearchText ? sql<boolean>`(${flagTextMatch("m")} OR ${flagFuzzyMatch("m")})` : sql<boolean>`true`;
+        const facetsAll = matchedFacetConditions(companyId, query);
+        const branchWhere = (conditions: SQL[]) =>
+          conditions.length > 0 ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
+        // Count branches must match the result branch's column list; the
+        // trailing NULLs pad the issue data columns.
+        const countTail = sql`, NULL::uuid, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, NULL::uuid, NULL::text, NULL::uuid, NULL::timestamptz, NULL::timestamptz, NULL::double precision, NULL::text[]`;
+        const branches: SQL[] = [];
+
+        const wantResultRows = scopeIncludesIssues(scope)
+          && !(!hasSearchText && (scope === "comments" || scope === "documents"));
+        if (wantResultRows) {
+          const scoreSql = taskSearchScore(taskSearch);
+          const priorityOrderSql = sql`CASE m.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
+          const orderBySql = sort === "updated"
+            ? sql`m.updated_at DESC, score DESC, m.id DESC`
+            : sort === "created"
+              ? sql`m.created_at DESC, m.updated_at DESC, m.id DESC`
+              : sort === "priority"
+                ? sql`${priorityOrderSql} ASC, m.updated_at DESC, score DESC, m.id DESC`
+                : sql`score DESC, m.updated_at DESC, m.id DESC`;
+          const matchedFieldsSql = hasSearchText
+            ? sql`array_remove(ARRAY[
+                CASE WHEN ranked.ident_exact OR ranked.ident_starts
+                  OR issue_text.identifier ILIKE ${containsPattern}
+                  OR ${taskSearchFieldMatch(sql`issue_text.identifier`, taskSearch)} THEN 'identifier' END,
+                CASE WHEN ${taskSearchFieldMatch(sql`issue_text.title`, taskSearch)}
+                  OR ranked.fuzzy_title THEN 'title' END,
+                CASE WHEN ${taskSearchFieldMatch(sql`issue_text.description`, taskSearch)} THEN 'description' END,
+                CASE WHEN ranked.comment_match THEN 'comment' END,
+                CASE WHEN ranked.document_match THEN 'document' END
+              ], NULL)::text[]`
+            : sql`ARRAY[]::text[]`;
+          branches.push(sql`(
+            SELECT
+              'result'::text AS kind,
+              NULL::text AS value,
+              0 AS count,
+              ranked.id,
+              ranked.identifier,
+              ranked.title,
+              issue_text.description,
+              ranked.status,
+              ranked.display_status AS "displayStatus",
+              ranked.priority,
+              ranked.assignee_agent_id AS "assigneeAgentId",
+              ranked.assignee_user_id AS "assigneeUserId",
+              ranked.project_id AS "projectId",
+              ranked.created_at AS "createdAt",
+              ranked.updated_at AS "updatedAt",
+              ranked.score,
+              ${matchedFieldsSql} AS "matchedFields"
+            FROM (
+              SELECT
+                m.id,
+                m.identifier,
+                m.title,
+                m.status,
+                m.display_status,
+                m.priority,
+                m.assignee_agent_id,
+                m.assignee_user_id,
+                m.project_id,
+                m.created_at,
+                m.updated_at,
+                m.ident_exact,
+                m.ident_starts,
+                m.fuzzy_title,
+                m.comment_match,
+                m.document_match,
+                ${scoreSql} AS score
+              FROM matched m
+              ${branchWhere([...facetsAll, scopeCond])}
+              ORDER BY ${orderBySql}
+              LIMIT ${fetchLimitSql}
+            ) ranked
+            INNER JOIN issues issue_text
+              ON issue_text.id = ranked.id
+              AND issue_text.company_id = ${companyId}
+          )`);
+        }
+
+        const filterExpr = (conditions: SQL[]) =>
+          conditions.length > 0 ? sql`FILTER (WHERE ${sql.join(conditions, sql` AND `)})` : sql``;
+        const scalarSelects: SQL[] = [];
+        const scalarValues: SQL[] = [];
+        let scalarIndex = 0;
+        const addScalarCount = (kind: string, value: string | null, conditions: SQL[]) => {
+          const alias = sql.raw(`c_${scalarIndex++}`);
+          scalarSelects.push(sql`count(*) ${filterExpr(conditions)}::int AS ${alias}`);
+          scalarValues.push(sql`(${kind}::text, ${value === null ? sql`NULL::text` : sql`${value}::text`}, agg.${alias})`);
+        };
+
+        if (scope === "all" || scope === "issues") {
+          addScalarCount("type:issue", null, [...facetsAll, titleCond]);
+        }
+        if (hasSearchText && (scope === "all" || scope === "comments")) {
+          addScalarCount("type:comment", null, [...facetsAll, flagScopeCondition("m", "comments")]);
+        }
+        if (hasSearchText && (scope === "all" || scope === "documents")) {
+          addScalarCount("type:document", null, [...facetsAll, flagScopeCondition("m", "documents")]);
+        }
+
+        const updatedBaseQuery = { ...query, updatedWithin: undefined, updatedAfter: undefined };
+        const updatedBaseFacets = matchedFacetConditions(companyId, updatedBaseQuery);
+        for (const option of COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS) {
+          const start = updatedWithinStart(option);
+          if (!start) continue;
+          addScalarCount("facet:updatedWithin", option, [
+            optionCond,
+            ...updatedBaseFacets,
+            sql`m.updated_at >= ${start.toISOString()}::timestamptz`,
+          ]);
+        }
+
+        if (scopeIncludesIssues(scope)) {
+          addScalarCount("total:current", null, [scopeCond, ...facetsAll]);
+          if (filtersActive.length > 0) {
+            addScalarCount("total:unfiltered", null, [scopeCond]);
+            for (const filter of filtersActive) {
+              addScalarCount(`total:omit:${filter.key}`, null, [scopeCond, ...matchedFacetConditions(companyId, query, filter.key)]);
+            }
+          }
+        }
+
+        const membershipWindow = companySearchUpdatedWithinMs(query.updatedWithin);
+        if (options?.onNextMembershipChange && membershipWindow !== null && scopeIncludesIssues(scope)) {
+          // Includes rows outside the visible page: their expiry can move an
+          // offset/priority-ranked result into the watched set without a write.
+          const expiryAlias = sql.raw(`t_${scalarIndex++}`);
+          scalarSelects.push(sql`min(m.updated_at) ${filterExpr([scopeCond, ...facetsAll])}::text AS ${expiryAlias}`);
+          scalarValues.push(sql`('membership-expiry'::text, agg.${expiryAlias}, 0::int)`);
+        }
+
+        if (scalarSelects.length > 0) {
+          branches.push(sql`
+            SELECT v.kind, v.value, v.count ${countTail}
+            FROM (
+              SELECT ${sql.join(scalarSelects, sql`, `)}
+              FROM matched m
+            ) agg
+            CROSS JOIN LATERAL (
+              VALUES ${sql.join(scalarValues, sql`, `)}
+            ) AS v(kind, value, count)
+          `);
+        }
+
+        const activeFilterKeySet = new Set(filtersActive.map((filter) => filter.key));
+        const facetSpecs: Array<{
+          kind: string;
+          columnSql: SQL;
+          omit: CompanySearchIssueFilterKey;
+          nonNull?: boolean;
+        }> = [
+          { kind: "facet:status", columnSql: sql`m.status`, omit: "status" },
+          { kind: "facet:displayStatus", columnSql: sql`m.display_status`, omit: "status" },
+          { kind: "facet:priority", columnSql: sql`m.priority`, omit: "priority" },
+          { kind: "facet:assigneeAgentId", columnSql: sql`m.assignee_agent_id`, omit: "assigneeAgentId", nonNull: true },
+          { kind: "facet:assigneeUserId", columnSql: sql`m.assignee_user_id`, omit: "assigneeUserId", nonNull: true },
+          { kind: "facet:projectId", columnSql: sql`m.project_id`, omit: "projectId", nonNull: true },
+        ];
+        const facetGroups = new Map<string, { omit?: CompanySearchIssueFilterKey; specs: typeof facetSpecs }>();
+        for (const spec of facetSpecs) {
+          const groupKey = activeFilterKeySet.has(spec.omit) ? spec.omit : "__all__";
+          let group = facetGroups.get(groupKey);
+          if (!group) {
+            group = { omit: groupKey === "__all__" ? undefined : spec.omit, specs: [] };
+            facetGroups.set(groupKey, group);
+          }
+          group.specs.push(spec);
+        }
+        for (const { omit, specs } of facetGroups.values()) {
+          const groupConditions = [optionCond, ...matchedFacetConditions(companyId, query, omit)];
+          if (specs.length === 1) {
+            const spec = specs[0]!;
+            const extra = spec.nonNull ? [sql`${spec.columnSql} IS NOT NULL`] : [];
+            branches.push(sql`
+              SELECT ${spec.kind}::text AS kind, ${spec.columnSql}::text AS value, count(*)::int AS count ${countTail}
+              FROM matched m
+              ${branchWhere([...groupConditions, ...extra])}
+              GROUP BY 2
+            `);
+          } else {
+            const kindCases = specs.map((spec) => sql`WHEN grouping(${spec.columnSql}) = 0 THEN ${spec.kind}::text`);
+            const valueCases = specs.map((spec) => sql`WHEN grouping(${spec.columnSql}) = 0 THEN ${spec.columnSql}::text`);
+            const groupingSets = specs.map((spec) => sql`(${spec.columnSql})`);
+            branches.push(sql`
+              SELECT
+                CASE ${sql.join(kindCases, sql` `)} END AS kind,
+                CASE ${sql.join(valueCases, sql` `)} END AS value,
+                count(*)::int AS count
+                ${countTail}
+              FROM matched m
+              ${branchWhere(groupConditions)}
+              GROUP BY GROUPING SETS (${sql.join(groupingSets, sql`, `)})
+            `);
+          }
+        }
+
+        branches.push(sql`
+          SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, ${issueFilters.length === 0 ? sql`count(*)::int` : sql`count(DISTINCT m.id)::int`} AS count ${countTail}
+          FROM matched m
+          INNER JOIN issue_labels matched_labels
+            ON matched_labels.issue_id = m.id
+            AND matched_labels.company_id = ${companyId}
+          ${branchWhere([optionCond, ...matchedFacetConditions(companyId, query, "labelId")])}
+          GROUP BY 2
+        `);
+
+        const resultRows = await runWithTaskSearchContextProbe(
+          db,
+          companyId,
+          taskSearch,
+          scope !== "issues",
+          (execDb, contextProbe, extra) =>
+            execDb.execute(sql`
+              ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, {
+                includeDisplayStatus: true,
+                includeFieldMatchFlags: false,
+                contextProbe,
+                literalCandidateIds: extra?.literalCandidateIds,
+                useFuzzyTrgmPrefilter: extra?.useFuzzyTrgmPrefilter,
+                preserveFuzzyContextFlags: true,
+              })}
+              ${sql.join(branches, sql` UNION ALL `)}
+            `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,
+          { enableRareTokenProbe: true },
+        );
+
+        const aggregates: IssueAggregates = {
+          typeCounts: { issue: 0, comment: 0, document: 0 },
+          filterOptionCounts: emptyFilterOptionCounts(),
+          totals: { current: 0, unfiltered: 0, omit: {} },
+        };
+        const issueRowsRaw: IssueSearchRow[] = [];
+        let nextMembershipChange: Date | null = null;
+        for (const row of resultRows) {
+          if (row.kind === "result") {
+            issueRowsRaw.push({
+              id: row.id,
+              identifier: row.identifier,
+              title: row.title,
+              description: row.description,
+              status: row.status,
+              displayStatus: row.displayStatus,
+              priority: row.priority,
+              assigneeAgentId: row.assigneeAgentId,
+              assigneeUserId: row.assigneeUserId,
+              projectId: row.projectId,
+              createdAt: row.createdAt,
+              updatedAt: row.updatedAt,
+              score: row.score,
+              matchedFields: row.matchedFields,
+              commentSnippet: null,
+              commentId: null,
+              documentSnippet: null,
+              documentTitle: null,
+              documentKey: null,
+            });
+            continue;
+          }
+          if (row.kind === "membership-expiry" && row.value && membershipWindow !== null) {
+            nextMembershipChange = new Date(new Date(row.value).getTime() + membershipWindow + 1);
+          }
+          const count = Number(row.count ?? 0);
+          if (row.kind === "type:issue") aggregates.typeCounts.issue = count;
+          else if (row.kind === "type:comment") aggregates.typeCounts.comment = count;
+          else if (row.kind === "type:document") aggregates.typeCounts.document = count;
+          else if (row.kind === "facet:displayStatus" && row.value && (ISSUE_DISPLAY_STATUSES as readonly string[]).includes(row.value)) {
+            aggregates.filterOptionCounts.displayStatus![row.value as keyof NonNullable<CompanySearchFilterOptionCounts["displayStatus"]>] = count;
+          }
+          else if (row.kind === "facet:status" && row.value && (ISSUE_STATUSES as readonly string[]).includes(row.value)) {
+            aggregates.filterOptionCounts.status[row.value as keyof CompanySearchFilterOptionCounts["status"]] = count;
+          } else if (row.kind === "facet:priority" && row.value && (ISSUE_PRIORITIES as readonly string[]).includes(row.value)) {
+            aggregates.filterOptionCounts.priority[row.value as keyof CompanySearchFilterOptionCounts["priority"]] = count;
+          } else if (row.kind === "facet:assigneeAgentId" && row.value) aggregates.filterOptionCounts.assigneeAgentId[row.value] = count;
+          else if (row.kind === "facet:assigneeUserId" && row.value) aggregates.filterOptionCounts.assigneeUserId[row.value] = count;
+          else if (row.kind === "facet:projectId" && row.value) aggregates.filterOptionCounts.projectId[row.value] = count;
+          else if (row.kind === "facet:labelId" && row.value) aggregates.filterOptionCounts.labelId[row.value] = count;
+          else if (row.kind === "facet:updatedWithin" && row.value) {
+            aggregates.filterOptionCounts.updatedWithin[row.value as CompanySearchUpdatedWithinOption] = count;
+          } else if (row.kind === "total:current") aggregates.totals.current = count;
+          else if (row.kind === "total:unfiltered") aggregates.totals.unfiltered = count;
+          else if (row.kind.startsWith("total:omit:")) {
+            aggregates.totals.omit[row.kind.slice("total:omit:".length) as CompanySearchIssueFilterKey] = count;
+          }
+        }
+        options?.onNextMembershipChange?.(nextMembershipChange);
+        const issueRowIds = issueRowsRaw.map((row) => row.id);
+        const [enrichedRows, externalStates, blockerAttention] = await Promise.all([
+          enrichIssueSnippets(db, companyId, issueRowsRaw, taskSearch),
+          issueRowIds.length > 0
+            ? db
+                .select({ id: issues.id, state: externalConversationStateSql() })
+                .from(issues)
+                .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueRowIds)))
+            : Promise.resolve([]),
+          issueRowIds.length > 0
+            ? listIssueStatusBlockerAttention(
+                db,
+                companyId,
+                issueRowsRaw.map((row) => ({
+                  id: row.id,
+                  status: row.status,
+                  displayStatus: row.displayStatus,
+                  assigneeAgentId: row.assigneeAgentId,
+                  assigneeUserId: row.assigneeUserId,
+                })),
+              )
+            : Promise.resolve(new Map() as Awaited<ReturnType<typeof listIssueStatusBlockerAttention>>),
+        ]);
+        return {
+          rows: enrichedRows,
+          aggregates,
+          externalStateById: new Map(externalStates.map((row) => [row.id, row.state])),
+          blockerAttention,
+        };
+      }
+
+      // --- agents / projects / artifacts ------------------------------------
       const simpleCondition = simpleTextCondition([
         sql`${agents.name}`,
         sql`${agents.role}`,
         sql`${agents.title}`,
         sql`${agents.capabilities}`,
-      ], containsPattern, tokenArray);
-      const agentRows = scopeIncludesAgents(scope)
-        ? await db
+      ], containsPattern, tokenPatternArray);
+      const projectCondition = simpleTextCondition([
+        sql`${projects.name}`,
+        sql`${projects.description}`,
+      ], containsPattern, tokenPatternArray);
+      const projectReadCondition = options?.projectReadCondition ?? sql<boolean>`true`;
+
+      async function fetchAgentsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesAgents(scope) || hasIssueOnlyFilters) {
+          return { rows: [] as SimpleSearchRow[], count: 0 };
+        }
+        const rows = await db
           .select({
             id: agents.id,
             title: agents.name,
             description: agents.capabilities,
             role: agents.role,
+            createdAt: agents.createdAt,
             updatedAt: agents.updatedAt,
+            totalCount: sql<number>`count(*) OVER()::int`,
           })
           .from(agents)
           .where(and(eq(agents.companyId, companyId), simpleCondition))
           .orderBy(desc(agents.updatedAt), desc(agents.id))
-          .limit(fetchLimit)
-        : [];
+          .limit(fetchLimitSql as unknown as number);
+        return { rows, count: Number(rows[0]?.totalCount ?? 0) };
+      }
 
-      const projectCondition = simpleTextCondition([
-        sql`${projects.name}`,
-        sql`${projects.description}`,
-      ], containsPattern, tokenArray);
-      const projectRows = scopeIncludesProjects(scope)
-        ? await db
+      async function fetchProjectsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesProjects(scope) || hasIssueOnlyFilters) {
+          return { rows: [] as SimpleSearchRow[], count: 0 };
+        }
+        const rows = await db
           .select({
             id: projects.id,
             title: projects.name,
             description: projects.description,
+            createdAt: projects.createdAt,
             updatedAt: projects.updatedAt,
+            totalCount: sql<number>`count(*) OVER()::int`,
           })
           .from(projects)
-          .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), projectCondition))
+          .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), projectCondition, projectReadCondition))
           .orderBy(desc(projects.updatedAt), desc(projects.id))
-          .limit(fetchLimit)
-        : [];
+          .limit(fetchLimitSql as unknown as number);
+        return { rows, count: Number(rows[0]?.totalCount ?? 0) };
+      }
 
-      const results: CompanySearchResult[] = [
-        ...(issueRows as IssueSearchRow[]).map((row) => issueResult(row, prefix, normalizedQuery, tokens)),
+      const artifactQuery = normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH);
+      const artifactContainsPattern = artifactQuery.length > 0
+        ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
+        : "__paperclip_no_match__";
+      const resolveDocumentSearchCondition = createDocumentArtifactSearchResolver(
+        db,
+        companyId,
+        artifactContainsPattern,
+        { agentAuthoredOnly: true },
+      );
+
+      async function countArtifacts(filters: CompanySearchQuery = query) {
+        if (options?.issueResultsOnly || !hasSearchText) return 0;
+        const artifactIssueFilters = issueFilterConditions(companyId, filters);
+        const artifactIssueConditions = [
+          eq(issues.companyId, companyId),
+          visibleIssueCondition(),
+          ...artifactIssueFilters,
+          ...(options?.issueReadCondition ? [options.issueReadCondition] : []),
+        ];
+        const workProductConditions = [
+          eq(issueWorkProducts.companyId, companyId),
+          eq(issueWorkProducts.type, "artifact"),
+          eq(issueWorkProducts.provider, "paperclip"),
+          workProductArtifactSearchCondition(companyId, artifactContainsPattern),
+          ...artifactIssueConditions,
+        ];
+        const dedupeWorkProductsSubquery = db
+          .select({
+            issueId: issueWorkProducts.issueId,
+            attachmentId: sql<string>`${issueWorkProducts.metadata}->>'attachmentId'`.as("attachment_id"),
+            textMatched: sql<boolean>`bool_or(${issueWorkProducts.title} ILIKE ${artifactContainsPattern} OR ${issueWorkProducts.summary} ILIKE ${artifactContainsPattern})`.as("text_matched"),
+          })
+          .from(issueWorkProducts)
+          .where(and(
+            eq(issueWorkProducts.companyId, companyId),
+            eq(issueWorkProducts.type, "artifact"),
+            eq(issueWorkProducts.provider, "paperclip"),
+            sql`${issueWorkProducts.metadata}->>'attachmentId' IS NOT NULL`,
+          ))
+          .groupBy(issueWorkProducts.issueId, sql`${issueWorkProducts.metadata}->>'attachmentId'`)
+          .as("dedupe_work_product");
+        const attachmentConditions = [
+          eq(issueAttachments.companyId, companyId),
+          isNull(issueAttachments.issueCommentId),
+          isNotNull(assets.createdByAgentId),
+          sql<boolean>`(
+            ${dedupeWorkProductsSubquery.attachmentId} IS NULL
+            OR (
+              NOT COALESCE(${dedupeWorkProductsSubquery.textMatched}, false)
+              AND NOT COALESCE(${issues.identifier} ILIKE ${artifactContainsPattern}, false)
+              AND NOT COALESCE(${issues.title} ILIKE ${artifactContainsPattern}, false)
+            )
+          )`,
+          attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
+          ...artifactIssueConditions,
+        ];
+        const [documentCount, workProductRows, attachmentRows] = await Promise.all([
+          countMatchingDocumentArtifacts(
+            db,
+            companyId,
+            resolveDocumentSearchCondition,
+            artifactIssueConditions,
+          ),
+          db.select({ count: sql<number>`count(*)::int` }).from(issueWorkProducts)
+            .innerJoin(issues, and(eq(issueWorkProducts.issueId, issues.id), eq(issues.companyId, issueWorkProducts.companyId)))
+            .where(and(...workProductConditions)),
+          db
+            .select({ count: sql<number>`count(*)::int` })
+            .from(issueAttachments)
+            .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, issueAttachments.companyId)))
+            .innerJoin(issues, and(eq(issueAttachments.issueId, issues.id), eq(issues.companyId, issueAttachments.companyId)))
+            .leftJoin(
+              dedupeWorkProductsSubquery,
+              and(
+                eq(dedupeWorkProductsSubquery.issueId, issueAttachments.issueId),
+                sql`${dedupeWorkProductsSubquery.attachmentId} = ${issueAttachments.id}::text`,
+              ),
+            )
+            .where(and(...attachmentConditions)),
+        ]);
+        return documentCount
+          + Number(workProductRows[0]?.count ?? 0)
+          + Number(attachmentRows[0]?.count ?? 0);
+      }
+
+      async function countAgents(filters: CompanySearchQuery = query) {
+        if (options?.issueResultsOnly || !hasSearchText || issueOnlyFiltersActive(filters)) return 0;
+        const rows = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), simpleCondition));
+        return Number(rows[0]?.count ?? 0);
+      }
+
+      async function countProjects(filters: CompanySearchQuery = query) {
+        if (options?.issueResultsOnly || !hasSearchText || issueOnlyFiltersActive(filters)) return 0;
+        const rows = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(projects)
+          .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), projectCondition, projectReadCondition));
+        return Number(rows[0]?.count ?? 0);
+      }
+
+      async function fetchArtifactsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesArtifacts(scope)) {
+          return { rows: [] as CompanyArtifact[], count: 0 };
+        }
+        const artifactFetchLimit = Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT);
+        const result = await companyArtifactsService(db).list(companyId, {
+          q: artifactQuery,
+          limit: artifactFetchLimit,
+        }, {
+          issueConditions: issueFilters,
+          readCondition: options?.issueReadCondition,
+          includeTotalCount: true,
+          resolveDocumentSearchCondition,
+        });
+        const count = result.totalCount ?? result.artifacts.length;
+        return { rows: result.artifacts, count };
+      }
+
+      const [company, issueSearchData, artifactData, agentData, projectData] = await Promise.all([
+        db
+          .select({ issuePrefix: companies.issuePrefix })
+          .from(companies)
+          .where(eq(companies.id, companyId))
+          .then((rows) => rows[0] ?? null),
+        fetchIssueSearchData(),
+        fetchArtifactsWithCount(),
+        fetchAgentsWithCount(),
+        fetchProjectsWithCount(),
+      ]);
+      const { rows: artifactRows, count: artifactCount } = artifactData;
+      const { rows: agentRows, count: agentCount } = agentData;
+      const { rows: projectRows, count: projectCount } = projectData;
+      const prefix = routePrefix(company?.issuePrefix);
+      const { rows: issueRows, aggregates } = issueSearchData;
+
+      const countsByType = emptySearchCounts();
+      countsByType.issue = aggregates.typeCounts.issue;
+      countsByType.comment = aggregates.typeCounts.comment;
+      countsByType.document = aggregates.typeCounts.document;
+      countsByType.artifact = artifactCount;
+      countsByType.agent = agentCount;
+      countsByType.project = projectCount;
+
+      const currentTotalCount = (scopeIncludesIssues(scope) ? aggregates.totals.current : 0)
+        + artifactCount
+        + agentCount
+        + projectCount;
+
+      const results: SearchResultWithSort[] = [
+        ...issueRows.map((row) => {
+          const result = issueResult(row, prefix, normalizedQuery, tokens);
+          return {
+            ...result,
+            sortCreatedAt: iso(row.createdAt),
+            sortPriorityRank: priorityRank(row.priority),
+          };
+        }),
+        ...artifactRows.map((artifact) => ({
+          ...artifactResult(artifact, normalizedQuery, tokens),
+          sortCreatedAt: artifact.updatedAt,
+          sortPriorityRank: ISSUE_PRIORITIES.length,
+        })),
         ...(agentRows as SimpleSearchRow[]).map((row) => {
           const terms = matchTerms(normalizedQuery, tokens);
           const snippet = createSnippet("capabilities", "Agent", row.description ?? row.role ?? row.title, terms);
@@ -656,6 +962,8 @@ export function companySearchService(db: Db) {
             snippets: snippet ? [snippet] : [],
             updatedAt: iso(row.updatedAt),
             previewImageUrl: null,
+            sortCreatedAt: iso(row.createdAt),
+            sortPriorityRank: ISSUE_PRIORITIES.length,
           };
         }),
         ...(projectRows as SimpleSearchRow[]).map((row) => {
@@ -673,22 +981,57 @@ export function companySearchService(db: Db) {
             snippets: snippet ? [snippet] : [],
             updatedAt: iso(row.updatedAt),
             previewImageUrl: null,
+            sortCreatedAt: iso(row.createdAt),
+            sortPriorityRank: ISSUE_PRIORITIES.length,
           };
         }),
-      ].sort((left, right) => {
-        if (right.score !== left.score) return right.score - left.score;
-        return (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "");
-      });
+      ].sort(compareSearchResults(sort));
 
-      const paged = results.slice(offset, offset + limit);
+      async function countTotalNonIssue(filters: CompanySearchQuery) {
+        const [artifactTotal, agentTotal, projectTotal] = await Promise.all([
+          scopeIncludesArtifacts(scope) ? countArtifacts(filters) : Promise.resolve(0),
+          scopeIncludesAgents(scope) ? countAgents(filters) : Promise.resolve(0),
+          scopeIncludesProjects(scope) ? countProjects(filters) : Promise.resolve(0),
+        ]);
+        return artifactTotal + agentTotal + projectTotal;
+      }
+
+      const filtersActive = activeIssueFilters(query);
+      const zeroResults = currentTotalCount === 0 && filtersActive.length > 0
+        ? {
+          unfilteredTotal: (scopeIncludesIssues(scope) ? aggregates.totals.unfiltered : 0)
+            + await countTotalNonIssue(queryWithoutIssueFilters(query)),
+          loosenSuggestions: (await Promise.all(filtersActive.map(async (filter) => {
+            const resultCount = (scopeIncludesIssues(scope) ? aggregates.totals.omit[filter.key] ?? 0 : 0)
+              + await countTotalNonIssue(queryWithoutFilter(query, filter.key));
+            return {
+              filter: filter.key,
+              values: filter.values,
+              resultCount,
+              additionalCount: Math.max(0, resultCount - currentTotalCount),
+            };
+          }))).sort((left, right) => right.additionalCount - left.additionalCount),
+        }
+        : null;
+
+      const paged = results.slice(offset, offset + limit).map(stripInternalSortFields);
+      for (const result of paged) {
+        if (!result.issue) continue;
+        result.issue.externalConversationState = issueSearchData.externalStateById.get(result.issue.id) ?? null;
+        const attention = issueSearchData.blockerAttention.get(result.issue.id);
+        if (attention) result.issue.blockerAttention = attention;
+      }
       return {
         query: query.q,
         normalizedQuery,
         scope,
+        sort,
         limit,
         offset,
         results: paged,
-        countsByType: makeCounts(results),
+        countsByType,
+        filterOptionCounts: aggregates.filterOptionCounts,
+        zeroResults,
         hasMore: results.length > offset + limit,
       };
     },

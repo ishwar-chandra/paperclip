@@ -1,12 +1,9 @@
 ---
 name: prcheckloop
 description: >
-  Iteratively gets a GitHub pull request's checks green. Detects the PR for the
-  current branch or uses a provided PR number, waits for every check on the
-  latest head SHA to appear and finish, investigates failing checks, fixes
-  actionable code or test issues, pushes, and repeats. Escalates with a precise
-  blocker when failures are external, flaky, or not safely fixable. Use when a
-  PR still has unsuccessful checks after review fixes, including after greploop.
+  Iterate on a GitHub PR until latest-head checks are green or a precise blocker
+  is named. Use when a PR still has failing or pending checks after review fixes,
+  including after greploop.
 ---
 
 # PRCheckloop
@@ -94,8 +91,12 @@ After a new push, checks can take a moment to appear. Poll every 15-30 seconds
 until one of these is true:
 
 - checks have appeared and every item is in a terminal state
-- checks have appeared and at least one failed
 - no checks appear after a reasonable wait, usually 2 minutes
+
+When a check fails early, start the fix, but do not push it yet. A push cancels
+the remaining checks and starts a new review, so the other failures stay hidden
+until the next round. Wait until every check and the review for this SHA are
+terminal, then push one commit series that fixes everything they found.
 
 Treat these as terminal success states:
 

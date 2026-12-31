@@ -4,6 +4,7 @@ import {
   buildCompanyUserInlineOptions,
   buildCompanyUserLabelMap,
   buildCompanyUserProfileMap,
+  buildIssueMentionOptions,
   buildMarkdownMentionOptions,
 } from "./company-members";
 
@@ -30,7 +31,7 @@ describe("company-members helpers", () => {
     ]);
 
     expect(labels.get("user-1")).toBe("Taylor");
-    expect(labels.get("local-board")).toBe("Board");
+    expect(labels.get("local-board")).toBe("Local user");
   });
 
   it("builds user profiles with labels and avatars", () => {
@@ -47,7 +48,7 @@ describe("company-members helpers", () => {
       image: "https://example.com/taylor.png",
     });
     expect(profiles.get("local-board")).toEqual({
-      label: "Board",
+      label: "Local user",
       image: null,
     });
   });
@@ -82,11 +83,70 @@ describe("company-members helpers", () => {
     ]);
   });
 
+  it("preserves custom project icons on markdown mention options", () => {
+    const options = buildMarkdownMentionOptions({
+      projects: [
+        { id: "project-1", name: "Paperclip", color: "#22c55e", icon: "flame" },
+        { id: "project-2", name: "Cloud", color: "#ec4899", icon: null },
+      ],
+    });
+
+    expect(options).toEqual([
+      { id: "project:project-2", name: "Cloud", kind: "project", projectId: "project-2", projectColor: "#ec4899", projectIcon: null },
+      { id: "project:project-1", name: "Paperclip", kind: "project", projectId: "project-1", projectColor: "#22c55e", projectIcon: "flame" },
+    ]);
+  });
+
+  it("builds issue mention options with identifier + title search text", () => {
+    const options = buildIssueMentionOptions([
+      { id: "issue-1", identifier: "PAP-102", title: "@task references", assigneeAgentId: "iris" },
+      { id: "issue-2", identifier: "PAP-7", title: "", assigneeUserId: "local-board" },
+    ]);
+
+    expect(options).toEqual([
+      {
+        id: "issue:issue-1",
+        name: "PAP-102 @task references",
+        kind: "issue",
+        issueId: "issue-1",
+        issueIdentifier: "PAP-102",
+        issueAssigneeKey: "agent:iris",
+      },
+      {
+        id: "issue:issue-2",
+        name: "PAP-7",
+        kind: "issue",
+        issueId: "issue-2",
+        issueIdentifier: "PAP-7",
+        issueAssigneeKey: "user:local-board",
+      },
+    ]);
+  });
+
+  it("appends issue mention options after agents and projects, preserving order", () => {
+    const options = buildMarkdownMentionOptions({
+      agents: [{ id: "agent-1", name: "CodexCoder", status: "active", icon: "code" }],
+      projects: [{ id: "project-1", name: "Paperclip App", color: "#336699" }],
+      issues: [
+        { id: "issue-2", identifier: "PAP-50", title: "Newer" },
+        { id: "issue-1", identifier: "PAP-3", title: "Older" },
+      ],
+    });
+
+    expect(options.map((option) => option.id)).toEqual([
+      "agent:agent-1",
+      "project:project-1",
+      "issue:issue-2",
+      "issue:issue-1",
+    ]);
+  });
+
   it("accepts read-only directory entries for assignee and mention helpers", () => {
     const users: CompanyUserDirectoryEntry[] = [
       {
         principalId: "user-1",
         status: "active",
+        membershipRole: null,
         user: { id: "user-1", name: "Taylor", email: "taylor@example.com", image: null },
       },
     ];

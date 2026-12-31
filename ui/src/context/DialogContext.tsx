@@ -13,11 +13,12 @@ interface NewIssueDefaults {
   parentTitle?: string;
   executionWorkspaceId?: string;
   executionWorkspaceMode?: string;
-  parentExecutionWorkspaceLabel?: string;
   assigneeAgentId?: string;
   assigneeUserId?: string;
   title?: string;
   description?: string;
+  /** Open the created task after submission; disabled unless the caller opts in. */
+  navigateOnCreate?: boolean;
 }
 
 interface NewGoalDefaults {
@@ -48,6 +49,11 @@ interface DialogContextValue {
   onboardingOptions: OnboardingOptions;
   openOnboarding: (options?: OnboardingOptions) => void;
   closeOnboarding: () => void;
+  // Whether the user has dismissed the route-driven onboarding wizard (the one
+  // that auto-opens on /onboarding). Shared so the route launcher can hand off
+  // fully to the wizard instead of remaining interactive behind it.
+  onboardingRouteDismissed: boolean;
+  setOnboardingRouteDismissed: (dismissed: boolean) => void;
 }
 
 type DialogStateValue = Pick<
@@ -60,12 +66,19 @@ type DialogStateValue = Pick<
   | "newAgentOpen"
   | "onboardingOpen"
   | "onboardingOptions"
+  | "onboardingRouteDismissed"
 >;
 
 type DialogActionsValue = Omit<DialogContextValue, keyof DialogStateValue>;
 
+type OnboardingDialogStateValue = Pick<
+  DialogContextValue,
+  "onboardingOpen" | "onboardingRouteDismissed"
+>;
+
 const DialogStateContext = createContext<DialogStateValue | null>(null);
 const DialogActionsContext = createContext<DialogActionsValue | null>(null);
+const OnboardingDialogStateContext = createContext<OnboardingDialogStateValue | null>(null);
 
 export function DialogProvider({ children }: { children: ReactNode }) {
   const [newIssueOpen, setNewIssueOpen] = useState(false);
@@ -76,6 +89,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
   const [newAgentOpen, setNewAgentOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingOptions, setOnboardingOptions] = useState<OnboardingOptions>({});
+  const [onboardingRouteDismissed, setOnboardingRouteDismissed] = useState(false);
 
   const openNewIssue = useCallback((defaults: NewIssueDefaults = {}) => {
     setNewIssueDefaults(defaults);
@@ -133,6 +147,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
       newAgentOpen,
       onboardingOpen,
       onboardingOptions,
+      onboardingRouteDismissed,
     }),
     [
       newIssueOpen,
@@ -143,6 +158,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
       newAgentOpen,
       onboardingOpen,
       onboardingOptions,
+      onboardingRouteDismissed,
     ],
   );
 
@@ -158,6 +174,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
       closeNewAgent,
       openOnboarding,
       closeOnboarding,
+      setOnboardingRouteDismissed,
     }),
     [
       openNewIssue,
@@ -170,16 +187,31 @@ export function DialogProvider({ children }: { children: ReactNode }) {
       closeNewAgent,
       openOnboarding,
       closeOnboarding,
+      setOnboardingRouteDismissed,
     ],
+  );
+
+  const onboardingStateValue = useMemo<OnboardingDialogStateValue>(
+    () => ({
+      onboardingOpen,
+      onboardingRouteDismissed,
+    }),
+    [onboardingOpen, onboardingRouteDismissed],
   );
 
   return (
     <DialogActionsContext.Provider value={actionsValue}>
-      <DialogStateContext.Provider value={stateValue}>
-        {children}
-      </DialogStateContext.Provider>
+      <OnboardingDialogStateContext.Provider value={onboardingStateValue}>
+        <DialogStateContext.Provider value={stateValue}>
+          {children}
+        </DialogStateContext.Provider>
+      </OnboardingDialogStateContext.Provider>
     </DialogActionsContext.Provider>
   );
+}
+
+export function useOptionalOnboardingDialogState() {
+  return useContext(OnboardingDialogStateContext);
 }
 
 export function useDialogActions() {
